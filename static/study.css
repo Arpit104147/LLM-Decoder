@@ -1,0 +1,58 @@
+/* Study view: read a model file. Colours for layer types are fixed per type (dataviz default slots). */
+:root { --t-attn: #257de0; --t-linear: #f47230; --t-ssm: #00b894; --t-other: #f2a600; --t-moe: #e24d8b; --t-mlp: #6a4ce2; --t-ngram: #008a17; }
+@media (prefers-color-scheme: dark) {
+  :root { --t-attn: #338ced; --t-linear: #e76624; --t-ssm: #00a888; --t-other: #d28e05; --t-moe: #e24d8b; --t-mlp: #9887ef; --t-ngram: #0aac23; }
+}
+.st-pick { max-width: 860px; }
+.st-pick tr { cursor: pointer; }
+.st-head { display: flex; gap: 14px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; padding-bottom: 10px; }
+.st-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.st-tile { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; }
+.st-tile b { display: block; font-size: 18px; font-weight: 600; }
+.st-tile span { color: var(--muted); font-size: 12px; }
+.st-bars { display: grid; grid-template-columns: minmax(130px, 220px) 1fr 130px; gap: 6px 12px; align-items: center; }
+.st-bars .name { font-weight: 500; }
+.st-bars .name small { display: block; font-weight: 400; color: var(--muted); line-height: 1.35; }
+.st-bar { height: 12px; }
+.st-bar i { display: block; height: 100%; background: var(--t-attn); border-radius: 0 4px 4px 0; min-width: 2px; }
+.st-bars .num { font-family: var(--mono); font-size: 12px; text-align: right; color: var(--muted); }
+.st-feats { margin: 0; padding-left: 18px; }
+.st-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+.st-tok { border: 1px solid var(--line2); border-radius: 3px; padding: 1px 6px; font-family: var(--mono); font-size: 12px; white-space: pre; text-align: center; }
+.st-tok small { display: block; color: var(--faint); font-size: 10px; }
+.st-tok:nth-child(odd) { background: var(--sunken); }
+.st-tok.special { border-color: var(--accent); color: var(--accent-text); }
+.st-merge { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.st-merge b { color: var(--text); font-weight: 600; }
+.st-strip { display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0; }
+.st-cell { width: 34px; min-height: 40px; padding: 2px 0 0; flex-direction: column; gap: 2px; justify-content: flex-start; font-family: var(--mono); font-size: 11px; }
+.st-cell i { display: block; width: 24px; height: 6px; border-radius: 2px; }
+.st-cell.on { outline: 2px solid var(--accent); outline-offset: 0; }
+.st-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }
+.st-legend i { display: inline-block; width: 12px; height: 8px; border-radius: 2px; margin-right: 5px; }
+.st-scroll { overflow-x: auto; }
+.st-values { border-collapse: collapse; font-family: var(--mono); font-size: 11px; }
+.st-values td { border: 1px solid var(--line); padding: 2px 6px; text-align: right; white-space: nowrap; }
+.st-math { margin: 6px 0; padding: 8px 10px; background: var(--sunken); border-radius: var(--radius); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
+.st-op { display: grid; grid-template-columns: 26px 1fr; gap: 0 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.st-op:last-child { border-bottom: 0; }
+.st-op > b { font-family: var(--mono); color: var(--faint); font-weight: 400; }
+.st-ten { display: inline-block; font-family: var(--mono); font-size: 11px; border: 1px solid var(--line2); border-radius: 3px; padding: 0 5px; margin: 2px 4px 0 0; color: var(--muted); }
+.st-code { max-height: 65vh; overflow: auto; margin: 10px 0 0; padding: 10px 12px; background: var(--sunken); border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); font-size: 12px; line-height: 1.45; }
+.st-score b { font-size: 24px; font-weight: 600; margin-right: 6px; }
+button.st-tok { display: inline-block; min-height: 0; background: var(--surface); }
+button.st-tok.on { outline: 2px solid var(--accent); }
+.film-stage { position: relative; height: min(72vh, 640px); min-height: 440px; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface2); user-select: none; margin-bottom: 12px; }
+.film-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; cursor: grab; }
+.film-head { position: absolute; left: 16px; top: 10px; right: 16px; pointer-events: none; }
+.film-head span { color: var(--muted); font-size: 12px; }
+.film-head h2 { font-size: 20px; margin: 0; line-height: 1.25; }
+.film-cap { position: absolute; left: 16px; right: 16px; bottom: 56px; pointer-events: none; }
+.film-cap p { margin: 0; font-size: 15px; line-height: 1.4; max-width: 70ch; }
+.film-ctl { position: absolute; inset: auto 12px 10px; display: flex; gap: 6px; align-items: center; }
+.film-ctl > button { width: 34px; justify-content: center; }
+#fmBar { flex: 1; display: flex; gap: 3px; min-width: 0; }
+#fmBar button { flex: 1; min-width: 0; height: 30px; padding: 0; position: relative; border: 0; background: none; }
+#fmBar i { position: absolute; inset: 13px 0; border-radius: 2px; background: var(--line2); overflow: hidden; }
+#fmBar i::after { content: ""; position: absolute; inset: 0; background: var(--text); transform-origin: left; transform: scaleX(var(--p, 0)); }
+#fmBar button[aria-current="step"] i { inset-block: 11px; }

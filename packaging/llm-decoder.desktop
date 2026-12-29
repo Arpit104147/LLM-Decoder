@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LLM Decoder
+Comment=Open, study, trace and edit GGUF language models
+Exec=llm-decoder
+Icon=llm-decoder
+Categories=Development;Science;
+Terminal=false

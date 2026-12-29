@@ -42,6 +42,19 @@ ws = core.extract_workspace(src, max_rows=256, max_cols=256, log=lambda *_: None
 d = core.WORKSPACES / ws
 orig = GGUFReader(str(src))
 
+print("0) which differences count as an edit")
+one = np.float32(0.3)
+nxt = float(np.nextafter(one, np.float32(1)))
+for name, new, base, typ, want in [
+        ("8-digit rounding of a float32", float("%.8g" % float(one)), float(one), "F32", False),
+        ("8-digit rounding of its 9-digit CSV text", float("%.8g" % float("%.9g" % float(one))), float(one), "F32", False),
+        ("the next float32 up", nxt, float(one), "F32", True),
+        ("a tiny number typed over zero", 1e-12, 0.0, "F32", True),
+        ("NaN left as NaN", float("nan"), float("nan"), "F32", False),
+        ("a tiny F64 change", 1 + 1e-12, 1.0, "F64", True),
+        ("a large integer off by one", 123456790, 123456789, "I32", True)]:
+    check(bool(core.changed_mask([new], [base], typ)[0]) == want, f"{name}: {'edit' if want else 'unchanged'}")
+
 print("1) export without edits is lossless")
 res = core.export_gguf(ws, log=lambda *_: None)
 out = GGUFReader(res["path"])

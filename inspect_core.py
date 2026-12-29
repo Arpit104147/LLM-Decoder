@@ -49,7 +49,7 @@ ROLES = [
     (r"attn_gate\.weight", "attention", "Head output gate",
      "Computes a per-head gate from the input that scales how much each attention head contributes.", "reads"),
     (r"attn_sinks\.weight", "attention", "Attention sinks", "Learned 'no-op' attention targets per head.", "other"),
-    (r"attn_(q_a|q_b|kv_a_mqa|kv_b|k_b|v_b)(_norm)?\.weight", "attention", "Low-rank attention (MLA)",
+    (r"attn_(q_a|q_b|kv_a|kv_a_mqa|kv_b|k_b|v_b)(_norm)?\.weight", "attention", "Low-rank attention (MLA)",
      "Compressed query / key-value projections (DeepSeek-style multi-head latent attention).", "reads"),
     (r"attn_rel_b\.weight|attn_rot_embd", "attention", "Position bias", "Relative position information for attention.", "other"),
     (r"post_attention_norm\.weight", "attention", "Post-mixer norm",
@@ -62,7 +62,7 @@ ROLES = [
      "A small causal filter over the last few tokens (one per channel): local mixing instead of attention.", "other"),
     (r"shortconv\.out_proj\.weight", "convolution", "Conv output projection",
      "ADDS the convolution's result to the residual stream. Each column = one direction it can write.", "writes"),
-    (r"ssm_(in|x|dt|a|d|conv1d|norm|out|b|c|dt_norm|b_norm|c_norm)\.(weight|bias)", "state-space", "State-space (Mamba) part",
+    (r"ssm_(in|x|dt|a|d|conv1d|norm|out|b|c|dt_norm|b_norm|c_norm)\.(weight|bias)|ssm_a|ssm_d", "state-space", "State-space (Mamba) part",
      "Part of a selective state-space block: a recurrent alternative to attention.", "other"),
     (r"time_mix_.*|channel_mix_.*", "rwkv", "RWKV mixing", "Part of an RWKV time-mix / channel-mix block.", "other"),
     (r"ffn_norm\.(weight|bias)", "mlp", "Pre-MLP norm", "Scales each hidden dimension before the MLP reads them.", "norm"),
@@ -80,7 +80,37 @@ ROLES = [
     (r"ffn_down_exps\.weight", "moe", "Experts' output weights", "What each expert's neurons write into the residual stream.", "writes"),
     (r"ffn_(gate|up)_shexp\.weight", "moe", "Shared expert input", "Input weights of the always-on shared expert.", "reads"),
     (r"ffn_down_shexp\.weight", "moe", "Shared expert output", "What the shared expert writes into the residual stream.", "writes"),
-    (r"layer_out_norm\.weight|layer_output_scale|.*_scale", "other", "Scale", "A learned scaling factor.", "norm"),
+    # ---- newer layer types
+    (r"ple_(key|value)\.weight", "ngram", "N-gram memory projection",
+     "Turns the vector looked up for the last few tokens into a key (compared with the hidden state) or a value (added).", "reads"),
+    (r"ple_norm_(key|query|conv)\.weight", "ngram", "N-gram memory norm", "Normalizes the n-gram signals before they are compared or filtered.", "norm"),
+    (r"ple_conv1d\.weight", "ngram", "N-gram memory filter", "A dilated filter over earlier n-gram signals, one per channel.", "other"),
+    (r"ssm_(alpha|beta|beta_alpha|d)(\.(weight|bias))?", "state-space", "Memory write / forget control",
+     "Decides how much of the running memory is forgotten and how strongly the current token is written into it.", "reads"),
+    (r"hc_.*", "hyper-connection", "Hyper-connection",
+     "Keeps several parallel residual streams and learns how to read from them and write back into them.", "other"),
+    (r"indexer\..*", "attention", "Sparse attention index", "Scores earlier tokens so attention only reads the most relevant ones.", "reads"),
+    (r"nextn\..*", "draft", "Draft-token head", "Predicts extra tokens for speculative decoding; not used for ordinary replies.", "other"),
+    (r"loop_.*", "loop", "Loop control", "Used when the same layers run more than once: adjusts them on each pass.", "other"),
+    (r"(attn|ffn)_res_query\.weight", "residual", "Attention over earlier layers",
+     "Picks how much of each earlier layer's output to read, instead of a plain running sum.", "other"),
+    (r"attn_rel(_bias|_clip)?\.weight|attn_q_clip\.weight|attn_sink_proj\.weight", "attention", "Position and clipping terms",
+     "Learned position scores, limits and extra targets used inside the attention sum.", "other"),
+    (r"attn_(k|v|post)_conv(_proj)?\.weight|ffn_post_conv\.weight", "convolution", "Short convolution",
+     "A small filter over the last few tokens, so nearby context is mixed in.", "other"),
+    (r"attn_(q|k|v)_inp_norm\.weight|attn_[qk]_b_norm\.weight", "attention", "Attention input norm", "Normalizes a signal inside attention.", "norm"),
+    (r"ffn_latent_(down|up)\.weight", "moe", "Latent projection for experts",
+     "Shrinks the hidden vector before the experts and expands their result back.", "other"),
+    (r"ffn_(pre_exp|routed)_norm\.weight", "moe", "Expert norm", "Normalizes what goes into or comes out of the experts.", "norm"),
+    (r"attn_qkv_gate\.weight", "attention", "Fused query/key/value and gate",
+     "Query, key, value and output gate of the linear-attention memory, stored as one matrix.", "reads"),
+    (r"ffn_gate_up_exps\.weight", "moe", "Experts' input weights",
+     "Gate and up matrices of all experts, stored together (3D: expert x 2 neurons x hidden).", "reads"),
+    (r"ffn_gate_inp_shexp\.weight", "moe", "Shared expert gate", "Decides how much the shared expert adds for this token.", "reads"),
+    (r"(post|pre)_ffw_norm_\d\.weight", "mlp", "MLP norm", "Extra norm around the second MLP / experts of the layer.", "norm"),
+    (r"state_(alpha|update)\.(weight|bias)", "loop", "Carried state", "Carries information from one loop pass to the next.", "other"),
+    (r".*\.(scale|input_scale)|.*_scale(\.weight)?|layer_out_norm\.weight", "other", "Weight scale",
+     "A multiplier stored next to a matrix (used by some quantized formats) or a learned scaling factor.", "norm"),
 ]
 GLOBAL_ROLES = {
     "token_embd.weight": ("embedding", "Token embedding table",
@@ -90,6 +120,8 @@ GLOBAL_ROLES = {
     "output_norm.weight": ("output", "Final norm", "Scales the final hidden vector before the LM head.", "norm"),
     "output_norm.bias": ("output", "Final norm bias", "Bias of the final layer norm.", "norm"),
     "rope_freqs.weight": ("position", "RoPE frequency factors", "Rescales rotary position frequencies (long-context support).", "other"),
+    "per_layer_token_embd.weight": ("ngram", "N-gram table",
+                                    "Rows picked by hashing the last few tokens. Each row is a small vector remembered for that word sequence.", "embed"),
     "token_embd_norm.weight": ("embedding", "Embedding norm", "Layer norm applied right after the embedding lookup (BERT-style).", "norm"),
     "token_embd_norm.bias": ("embedding", "Embedding norm bias", "Bias of the embedding layer norm.", "norm"),
     "token_types.weight": ("embedding", "Segment embeddings", "Added to tokens depending on which segment (sentence A/B) they are in.", "other"),
@@ -100,8 +132,22 @@ GLOBAL_ROLES = {
 LAYER_RX = re.compile(r"^((?:[a-z]+\.)?)blk\.(\d+)\.(.+)$")
 
 
+# whole-model tensors with a family of names
+GLOBAL_PATTERNS = [
+    (r"(output_)?hc_.*", "hyper-connection", "Hyper-connection", "Reads the parallel residual streams back into one.", "other"),
+    (r"(loop|state)_.*", "loop", "Loop control", "Used when a block of layers runs more than once.", "other"),
+    (r"output_res_query\.weight", "residual", "Final read over layers",
+     "Picks how much of each layer's output goes into the final vector.", "other"),
+    (r".*\.(scale|input_scale)", "other", "Weight scale", "A multiplier stored next to a matrix.", "norm"),
+]
+
+
 def describe_tensor(name):
     m = LAYER_RX.match(name)
+    if not m:
+        for rx, g, short, long, kind in GLOBAL_PATTERNS:
+            if re.fullmatch(rx, name):
+                return {"group": g, "role": short, "explain": long, "kind": kind, "layer": None}
     if name in GLOBAL_ROLES:
         g, short, long, kind = GLOBAL_ROLES[name]
         return {"group": g, "role": short, "explain": long, "kind": kind, "layer": None}
@@ -129,6 +175,32 @@ def _meta(d):
     return core.load_user_metadata(d)
 
 
+def layer_kinds(rests):
+    """What one layer is made of, from its tensor names (the part after "blk.N.")."""
+    kinds = []
+    if any(r.startswith(("attn_q.", "attn_qkv.", "attn_qkv_gate.", "attn_q_a.")) for r in rests):
+        kinds.append("attention")
+    if any(r.startswith("shortconv.") for r in rests):
+        kinds.append("convolution")
+    if any(r.startswith("ssm_") for r in rests):
+        kinds.append("state-space")
+    if any(r.startswith("time_mix") for r in rests):
+        kinds.append("rwkv")
+    if "attention" in kinds and "state-space" in kinds and not any(r.startswith("attn_output.") for r in rests):
+        # q/k/v read into a recurrent state, written out by ssm_out (Qwen3.5 / Qwen3-Next Gated DeltaNet): one
+        # linear-attention mixer, not two parts (Falcon-H1 has both side by side, with attn_output)
+        kinds = ["linear attention" if k == "attention" else k for k in kinds if k != "state-space"]
+    if any("_exps." in r for r in rests):
+        kinds.append("MoE MLP")
+    elif any(r.startswith(("ffn_up.", "ffn_gate.")) for r in rests):
+        kinds.append("MLP")
+    if any(r.startswith("ple_") for r in rests):
+        kinds.append("n-gram memory")
+    if any(r.startswith("loop_") for r in rests):
+        kinds.append("looped")
+    return kinds
+
+
 def anatomy(ws):
     d = core.workspace_dir(ws)
     man = core.load_manifest(d)
@@ -149,24 +221,7 @@ def anatomy(ws):
             glob.append(item)
     out = []
     for (prefix, i), ts in sorted(layers.items()):
-        rests = {LAYER_RX.match(t["name"]).group(3) for t in ts}
-        kinds = []
-        if any(r.startswith(("attn_q.", "attn_qkv.", "attn_q_a.")) for r in rests):
-            kinds.append("attention")
-        if any(r.startswith("shortconv.") for r in rests):
-            kinds.append("convolution")
-        if any(r.startswith("ssm_") for r in rests):
-            kinds.append("state-space")
-        if any(r.startswith("time_mix") for r in rests):
-            kinds.append("rwkv")
-        if "attention" in kinds and "state-space" in kinds and not any(r.startswith("attn_output.") for r in rests):
-            # q/k/v read into a recurrent state, written out by ssm_out (Qwen3.5 / Qwen3-Next Gated DeltaNet): one
-            # linear-attention mixer, not two parts (Falcon-H1 has both side by side, with attn_output)
-            kinds = ["linear attention" if k == "attention" else k for k in kinds if k != "state-space"]
-        if any("_exps." in r for r in rests):
-            kinds.append("MoE MLP")
-        elif any(r.startswith(("ffn_up.", "ffn_gate.")) for r in rests):
-            kinds.append("MLP")
+        kinds = layer_kinds({LAYER_RX.match(t["name"]).group(3) for t in ts})
         notes = []
         if not prefix and isinstance(swa, list) and i < len(swa) and "attention" in kinds:
             notes.append("sliding-window" if swa[i] else "full attention")
@@ -285,9 +340,7 @@ def _matrix(ws, name, log=None):
         # apply the user's edits so the tools see the model you are building
         cur_csv = core.read_csv(d / e["csv"])
         wr, wc = e["window"]
-        base = M[:wr, :wc].astype(np.float64)
-        mask = ~np.isclose(cur_csv, base, rtol=core.CHANGE_RTOL, atol=core.CHANGE_ATOL, equal_nan=True)
-        M[:wr, :wc][mask] = cur_csv[mask].astype(np.float16)
+        M[:wr, :wc] = cur_csv.astype(np.float16)      # the CSV holds the block's current values, edited or not
         for (r, c), val in core.load_sparse(d, e).items():
             M[r, c] = val
         norms = np.sqrt((M.astype(np.float32) ** 2).sum(1)) if R * C < 400_000_000 else \
@@ -414,16 +467,17 @@ def find_llama_server():
         return Path(os.environ["LLAMA_SERVER"])
     root = Path.home() / ".lmstudio" / "extensions" / "backends"
     cands = []
-    for exe in root.glob("*/llama-server.exe"):
+    for exe in root.glob("*/llama-server.exe" if os.name == "nt" else "*/llama-server"):
         m = re.search(r"(\d+)\.(\d+)\.(\d+)$", exe.parent.name)
         ver = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
-        cands.append((ver, "cuda" not in exe.parent.name, exe))   # newest first; prefer non-CUDA builds
+        name = exe.parent.name
+        cands.append((ver, "cuda" not in name, "vulkan" not in name, exe))   # newest first; prefer plain CPU builds
     if not cands:
         found = shutil.which("llama-server")
         if found:
             return Path(found)
         raise FileNotFoundError("llama.cpp's llama-server wasn't found. Install LM Studio (it ships one) or set LLAMA_SERVER.")
-    return sorted(cands, reverse=True)[0][2]
+    return sorted(cands, reverse=True)[0][-1]
 
 
 def _make_room(lens_dir, need, cap, log):

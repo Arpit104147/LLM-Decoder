@@ -193,6 +193,24 @@ if fixes:
         check(True, "after an edit, old fast-mode replies are not traced with the new weights")
     fc.delete(ws, "g1")
 
+# nothing from a held-out question reaches the computed edit, even once that question has been traced
+tst.ensure_traces(ws, rf["id"], [0, 1, 2, 3, 4], log=q)
+rf2 = tst.get_test(ws, rf["id"])
+held_ids = {x["trace"] for x in rf2["items"] if x["i"] in held_}
+again = tc.chat(ws, [{"role": "user", "content": rf2["items"][3]["question"]}], max_new=2, temperature=0,
+                which="edited", log=q)["id"]          # the same question asked again in an ordinary chat
+hidden = set(tst.held_out_traces(ws, rf2, held_))
+check(held_ids <= hidden and again in hidden and not hidden & {x["trace"] for x in rf2["items"] if x["i"] in tr_},
+      "held-out chats are recognised: the test's own traces and another chat with the same question")
+if tst.analyze(ws, rf["id"], log=q, split=0.6, measure=0)["rows"]:
+    first = tst.recommend(ws, rf["id"], split=0.6, measure=0, layer=L, log=q)["solution"]
+    d_first = fc._SOL[first["sid"]]["patches"][0]["delta"].copy()
+    for t in hidden:
+        tc.delete_trace(ws, t)
+    second = tst.recommend(ws, rf["id"], split=0.6, measure=0, layer=L, log=q)["solution"]
+    check(np.array_equal(d_first, fc._SOL[second["sid"]]["patches"][0]["delta"]),
+          "removing the held-out chats leaves the computed weights unchanged")
+
 # ------------------------------------------------------------------ 6. total effects (switching parts off)
 a3 = tst.analyze(ws, rf["id"], log=q, measure=2)
 mx = [x for x in a3["rows"] if x.get("total_top")]

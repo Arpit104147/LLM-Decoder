@@ -26,3 +26,7 @@ studies/*/bench_gsm_cap.txt
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# AppImage build outputs (large binaries)
+dist/
+packaging/runtime-x86_64

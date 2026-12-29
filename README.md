@@ -39,13 +39,21 @@ python app.py
 The app opens at http://127.0.0.1:8765. On Windows you can also double-click **`start.bat`** (it installs the
 requirements the first time). Paste the path of a `.gguf` file and press **Extract**.
 
+### Linux app (AppImage)
+
+`packaging/build_appimage.sh` builds `dist/LLM_Decoder-x86_64.AppImage`: this computer's Python, the packages in
+`.venv` and the app in one file. Run it by double-clicking; it opens in your browser, and **Quit app** in the sidebar
+stops it. Workspaces are kept in `~/.local/share/llm-decoder` (set `LLMDECODER_DATA` to change that), and what it
+prints goes to `app.log` there. llama.cpp is not inside: it is found in LM Studio as usual. The first build needs
+`mksquashfs` and `FROM_APPIMAGE=<an AppImage you have>` to copy the small AppImage runtime from.
+
 ## Requirements
 
 | Needed for | What |
 |---|---|
 | Everything | Python 3.12 (the version it is tested with) and the packages in `requirements.txt`: `gguf`, `numpy`, `flask`, `xlsxwriter`, `openpyxl` |
 | A model | any `.gguf` file, for example one downloaded with LM Studio |
-| Logit lens, Test tab fast mode, the held-out check, tests that compare with llama.cpp | llama.cpp's `llama-server`: found automatically in LM Studio or on `PATH`, or set `LLAMA_SERVER` to its path |
+| Logit lens, Test tab fast mode, the held-out check, tests that compare with llama.cpp | llama.cpp's `llama-server`: found automatically in LM Studio (Windows and Linux) or on `PATH`, or set `LLAMA_SERVER` to its path |
 | Excel round trip (optional) | Microsoft Excel or another program that edits `.xlsx` |
 | Memory | about 4 bytes per weight to trace a model fully in RAM (0.8B ≈ 3 GB); bigger models switch to a slower low-memory mode |
 
@@ -60,7 +68,7 @@ Developed and tested on Windows 11. The Python code is not Windows-specific, but
 | **Weights** | Excel-style grid with the exact float32 values. Click a cell and type, arrows to move, Ctrl+C / Ctrl+V with Excel, Del = 0, Ctrl+Z undo, Ctrl+S save. *Raw storage* shows how a number is really stored (quantized integers × scales). |
 | **Grow model** | Add layers on top (pass-through or copy), add tokens to the vocabulary, insert rows/columns. Every change can be undone. |
 | **Inspect** | *Anatomy*: what every tensor does (fixed rules on llama.cpp tensor names) and what kind each layer is. *Tokens*: tokens whose embeddings are closest to a token. *Neurons*: which words a row/column of a weight matrix pushes toward or reacts to. *Logit lens*: what the model would predict after layer N (real llama.cpp runs on cut-down copies). No AI involved. |
-| **Chat & trace** | Talk to the model. It runs here in Python from the workspace's weights (your edits included, or the original file), and every token is recorded. Click any token to see: the model's top guesses; how much each layer's attention and MLP pushed it; a map of all neurons × layers coloured by push or activation; the top neurons and heads with buttons that open **their exact weights** in the grid (ffn_down column, ffn_up / ffn_gate row, head slices); the logit lens; and which earlier tokens each attention head looked at. **Which layers really decided it**: switch each layer's attention / MLP off (output replaced by its average over the text), re-run everything after it, and see how much the token loses its lead over a competitor (default: the strongest *different* answer). Push is only the direct effect and always favours the last layers; on 24 study chats the two named the same layer once (`studies/qwen35-0.8b/layer_effects.md`). On the reply overview, **Which layers decided this reply** does the same for every reply token at once (one switched-off re-run per part over the whole text). The neuron maps have *one scale / per layer*. *Saved traces → Manage* searches, filters (chats / from tests / replayed) and deletes traces in bulk. Click a neuron to colour every token by how strongly it fired. Traces are saved in `workspaces/<model>/traces/`. |
+| **Chat & trace** | Talk to the model. It runs here in Python from the workspace's weights (your edits included, or the original file), and every token is recorded. For a model type the tracer can't run yet, choose **llama.cpp (no trace)** as the engine (picked for you in that case): text replies from llama.cpp on the CPU, with nothing to click. Click any token to see: the model's top guesses; how much each layer's attention and MLP pushed it; a map of all neurons × layers coloured by push or activation; the top neurons and heads with buttons that open **their exact weights** in the grid (ffn_down column, ffn_up / ffn_gate row, head slices); the logit lens; and which earlier tokens each attention head looked at. **Which layers really decided it**: switch each layer's attention / MLP off (output replaced by its average over the text), re-run everything after it, and see how much the token loses its lead over a competitor (default: the strongest *different* answer). Push is only the direct effect and always favours the last layers; on 24 study chats the two named the same layer once (`studies/qwen35-0.8b/layer_effects.md`). On the reply overview, **Which layers decided this reply** does the same for every reply token at once (one switched-off re-run per part over the whole text). The neuron maps have *one scale / per layer*. *Saved traces → Manage* searches, filters (chats / from tests / replayed) and deletes traces in bulk. Click a neuron to colour every token by how strongly it fired. Traces are saved in `workspaces/<model>/traces/`. |
 | **Test** | Paste questions as `question \| answer` (or load JSON / JSONL / CSV: GSM8K, MATH, MMLU, ARC, BoolQ… work as they are). The model answers each one and every answer is graded (numbers by value, multiple-choice letters, yes / no, text). **Fix wrong answers** in three steps: **1 · Analyse** finds the token where each wrong answer went wrong and which layers decided it (switch-off total effect on wrong − right); **2 · Compute** works out new weight values, by default as **one correction spread over the layers that decided it** (or in one part you choose), keeping right answers' outputs exactly; **3 · Check** asks questions the edit never saw, without and with it, and says whether it helps (McNemar test). *Apply* is the main button only for an edit that helps, and an edit bigger than half a matrix is blocked unless you choose *Apply anyway*. **Try 7 settings, keep what helps** does steps 2–3 for several settings. Tests are saved in `workspaces/<model>/tests/`. |
 | **Changes & Export** | Exact % of weights changed (10 decimal places), build the edited GGUF, or round-trip the weights through an Excel workbook. |
 
@@ -92,9 +100,19 @@ in each workspace).
   | State-space (`mamba`, `mamba2`, `jamba`, `granitehybrid`, `nemotron_h`, `falcon-h1`) | Mamba 1/2, Falcon-Mamba, Jamba, Granite 4.0 H, Nemotron-H / Nano 2, Falcon-H1 |
   | RWKV (`rwkv6`, `rwkv7`) | RWKV-6 (Finch), RWKV-7 (Goose), with RWKV's own tokenizer |
   | Gemma 3n (`gemma3n`) | Gemma 3n E2B / E4B (AltUp streams, LAuReL, per-layer embeddings, activation sparsity, KV sharing). Pushes are approximate: the 4 streams are merged non-linearly at the end. Matches llama.cpp token for token; probabilities within ~0.05 typically (0.26 at most in tests) |
-  | **Not yet** | Newer families your llama.cpp also knows: Gemma 4, Qwen3.5-MoE, Qwen3-VL, DeepSeek V3.2 / V4, GLM-5, Kimi K3 / Linear, Mistral 4, MiniMax M2/M3, ERNIE 4.5, EXAONE 4, Seed-OSS, SmolLM3, LFM2-MoE, Nemotron-H-MoE, Cohere 2, and older ones (Falcon 1, GPT-NeoX, StableLM, Phi-2, BLOOM…). Vision/audio encoders: only the text model is traced |
+  | Qwen 3.5 MoE (`qwen35moe`) | Qwen3.5 / Ornith MoE checkpoints |
+  | Qwen 3.8 / Qwen 4 (`qwen4exp`) | hyper-connections (several residual streams), the n-gram memory, sparse attention. Also run on the real Qwen4-35B-A3B and Qwen3.8 files |
+  | Gemma 4 (`gemma4`) | including the files whose later layers share a key/value cache |
+  | Muse Glimmer (`muse-glimmer`), Mistral 4 (`mistral4`) | |
+  | Nemotron-H MoE (`nemotron_h_moe`) | with or without the narrow latent the experts work in |
+  | NemoChonk (`nemochonk`) | three streams, gated delta memory, indexer attention |
+  | Inkling 2 (`inkling2`, `inkling2_loop`) | looped middle layers, block attention residuals, distance biases, SiTU experts. Also run on the real Inkling 2 Mini file |
+  | GLM-5 family (`glm-dsa`, `glm-loop`) | GLM-5 / 5.1 / 5.2 and GLM-5.4 (sparse attention; GLM-5.4's twice-run layers). Checked on tiny models only: no real file was available. Needs a llama.cpp that knows `glm-loop` to test |
+  | **Not yet** | Dory 2 (`dory2`), Qwen3-VL, DeepSeek V3.2 / V4, Kimi K3, MiniMax M2/M3, ERNIE 4.5, EXAONE 4, Seed-OSS, SmolLM3, LFM2-MoE, Cohere 2, and older ones (Falcon 1, GPT-NeoX, StableLM, Phi-2, BLOOM…). Vision/audio encoders: only the text model is traced |
 
-  Models of other architectures show which one is missing. Tokenizers: SentencePiece (Llama 2, Mistral 7B,
+  Models of other architectures show which one is missing (and can still be chatted with through llama.cpp). Separate `.scale`
+  tensors (some NVFP4 and QAT files) are applied as llama.cpp applies them; Fix answers doesn't edit a scaled weight,
+  and the grid shows stored values without the multiplier. Tokenizers: SentencePiece (Llama 2, Mistral 7B,
   Gemma, Phi-3) and byte-level BPE with 26 of llama.cpp's splitting rules (gpt-2, llama-bpe/llama3, qwen2,
   qwen35, gpt-4o, llama4, tekken, deepseek-v3, default, falcon, starcoder, refact, command-r, smollm, olmo, mpt,
   glm4, lfm2, exaone, codeshell, jais, dbrx, smaug-bpe, deepseek-r1-qwen…). Each is checked against llama.cpp
@@ -163,7 +181,7 @@ What is edited in each kind of layer:
 | Attention and MLP side by side | `ffn_down` | Command-R, Falcon-style |
 | Mixture of experts with a shared expert | `ffn_down_shexp` (every token uses it) | Qwen-MoE, DeepSeek, GLM-MoE, Llama 4 |
 | Mixture of experts, routed only | `ffn_down_exps` of the expert each fixed token is sent to first (one solve per expert) | Qwen3-MoE, Mixtral, OLMoE, GPT-OSS, Granite-MoE, Jamba |
-| No MLP (Mamba, RWKV) / merged streams (Gemma 3n) / low-memory mode | not supported (refused with the reason) | |
+| No MLP (Mamba, RWKV) / merged streams (Gemma 3n, Qwen 3.8 / 4, NemoChonk, Inkling 2, GLM-5.4) / low-memory mode | not supported (refused with the reason) | |
 
 Saved edits are `computed/<name>.npz` (patches: tensor, expert or −1, columns, values to **add**) plus a `.json`
 with what they fix. They are added after grid / CSV / `edit_weights.py` edits, in Chat & trace, Test, measure and
@@ -196,7 +214,8 @@ On the test models the biggest change per matrix drops from 8 % to 3 % (Llama), 
 An edit reliably fixes the answers it was computed from. That alone says nothing about **other** questions of the
 same kind, which is what matters, so the Test tab measures it before you apply anything:
 
-1. **Compute from** 50–80 % of the questions; the rest are *held out* (never used to compute the edit). They are the
+1. **Compute from** 50–80 % of the questions; the rest are *held out* (never used to compute the edit: neither their answers nor any saved chat
+   that asked the same question). They are the
    first ones in the file's order, or (*More → Pick them at random*) a random pick that is the same every time; use
    that when the file is sorted by topic or difficulty, so the held-out questions are of the same kind.
 2. **Check on the held-out questions**: llama.cpp asks them once without and once with the edit, with the test's own
@@ -334,6 +353,8 @@ python tests/test_big.py            # split models, low-memory export, disk chec
 python tests/test_trace.py          # chat tracer vs. llama.cpp on a real model: tokenizer, template, replies, probabilities, attribution
 python tests/test_trace_arch.py     # every architecture family vs. llama.cpp on tiny synthetic models (no download)
 python tests/test_trace_real.py model.gguf   # any real model file vs. llama.cpp (tokenizer, template, replies)
+python tests/test_tokenizers_real.py model.gguf   # only the tokenizer of any real model vs. llama.cpp (seconds, even for huge models)
+python tests/test_formats.py        # Q1_0, Q2_0, NVFP4 and IQ4_NL weights: read, trace, edit, export (vs. llama.cpp)
 python tests/test_fix.py            # Test tab + Fix answers: parsing, grading, calculation steps, token fixes, every layer kind (dense, output norm, parallel, shared / routed experts), save / export / delete
 python tests/test_math.py           # the maths, each against an independent method: least squares (optimality conditions, Eckart–Young), McNemar (brute force), LoRA form, residual prediction and goal gradient on 6 layer kinds, llama.cpp LoRA = edited file, the held-out check and search end to end
 python tests/test_grade.py          # grading: 100+ reply styles and dataset formats (numbers, fractions, multiple choice, yes/no, text, cut-off replies, answer positions)

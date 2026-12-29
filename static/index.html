@@ -344,14 +344,18 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
 }
 @media (max-width: 600px) { .c-folder { display: none; } }
 </style>
+<link rel="stylesheet" href="/static/study.css">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
 </head>
 <body>
 <div class="app">
   <aside class="side">
     <div class="brand">LLM Decoder<span>gguf</span></div>
     <button class="open" onclick="showHome()">Open model…</button>
+    <button class="open" style="margin-top:-6px" onclick="openStudy(null)">Study a model…</button>
     <h4>Workspaces</h4>
     <div class="wslist" id="wslist"></div>
+    <button class="open hidden" id="quitApp" style="margin-top:8px">Quit app</button>
     <div class="foot">Local only. Source .gguf files are read, never written.</div>
   </aside>
 
@@ -383,6 +387,9 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
       <div class="recent" id="recent"></div>
     </div>
 
+    <!-- ============ STUDY (static/study.js) ============ -->
+    <div class="wrap hidden" id="study"></div>
+
     <!-- ============ WORKSPACE ============ -->
     <div class="wrap hidden" id="ws">
       <div class="wshead">
@@ -395,6 +402,7 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
         <div class="row">
           <button onclick="openTarget('vscode')" title="Open the workspace folder in VS Code">Open in VS Code</button>
           <button onclick="openTarget('folder')">Show folder</button>
+          <button onclick="openStudy(S.data.source.gguf_path)" title="Tokenizer, layers, maths and code of the source model file">Study</button>
           <button onclick="copyAI()" title="Copies README_FOR_AI.md plus the workspace path, for pasting into a chat assistant">Copy AI prompt</button>
           <button class="primary" onclick="setTab('export')">Export…</button>
         </div>
@@ -466,6 +474,9 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
               <label class="row" style="gap:5px">Weights
                 <select id="chWeights" title="Which numbers the model runs with">
                   <option value="edited">Workspace (with your edits)</option><option value="original">Original file</option></select></label>
+              <label class="row" style="gap:5px">Engine
+                <select id="chEngine" title="Trace: the model runs here in Python and every token is recorded. llama.cpp: any model it supports, without a trace.">
+                  <option value="trace">Trace here (Python)</option><option value="llama">llama.cpp (no trace)</option></select></label>
               <select id="chHist" title="Saved traces"><option value="">Saved traces…</option></select>
               <span class="grow"></span>
               <span id="chModel" class="muted"></span>
@@ -711,7 +722,7 @@ async function loadWorkspaces() {
 }
 function showHome() {
   if (!leaveOK()) return;
-  S.ws = null; $("#home").classList.remove("hidden"); $("#ws").classList.add("hidden");
+  S.ws = null; $("#home").classList.remove("hidden"); $("#ws").classList.add("hidden"); $("#study").classList.add("hidden");
   history.replaceState(null, "", "#"); loadWorkspaces(); $("#path").focus();
 }
 async function browse() {
@@ -741,7 +752,7 @@ async function extract(overwrite = false) {
 async function openWS(name, tab) {
   if (!leaveOK()) return;
   S.ws = name; G.t = null; G.pending.clear(); G.undo = []; codeEd = null;
-  $("#home").classList.add("hidden"); $("#ws").classList.remove("hidden");
+  $("#home").classList.add("hidden"); $("#ws").classList.remove("hidden"); $("#study").classList.add("hidden");
   history.replaceState(null, "", "#" + encodeURIComponent(name));
   const ok = await reloadWS();
   if (S.ws !== name || ok === null) return;          // you already opened another workspace meanwhile
@@ -1561,6 +1572,7 @@ function chatReset() { Object.assign(C, { messages: [], trace: null, sel: null, 
 async function renderChat() {
   if (C.ws !== S.ws) { chatReset(); C.ws = S.ws; }
   $("#chWeights").onchange = e => { C.weights = e.target.value; refreshChatStatus(); };
+  $("#chEngine").onchange = e => { if (C.busy) return; C.engine = C.wanted = e.target.value; chatReset(); refreshChatStatus().then(() => { renderConv(); renderInsp(); }); };
   $("#chNew").onclick = () => { if (C.busy) return; chatReset(); renderConv(); renderInsp(); $("#chIn").focus(); };
   $("#chSend").onclick = sendChat;
   $("#chStop").onclick = () => C.jid && api("POST", `/api/jobs/${C.jid}/cancel`).catch(() => {});
@@ -1573,13 +1585,20 @@ async function renderChat() {
 async function refreshChatStatus() {
   try { C.status = await api("GET", wsUrl("/chat/status")); } catch (e) { if (e.stale) return; C.status = { supported: false, reason: e.message }; }
   const s = C.status, w = $("#chWeights").value;
+  const llama = s.llama || { available: false };
+  // the tracer if it can run this model (and it is what was chosen), else llama.cpp
+  C.engine = !s.supported && llama.available ? "llama" : (C.wanted || "trace");
+  $("#chEngine").value = C.engine;
+  $("#chEngine").options[0].disabled = !s.supported;
+  $("#chEngine").options[1].disabled = !llama.available;
   const lm = s.lowmem ? ` <span class="badge warn" title="${esc(s.note || "")}">low-memory mode</span>` : "";
-  $("#chModel").innerHTML = !s.supported ? `<span class="badge warn">not supported</span>` :
+  $("#chModel").innerHTML = C.engine === "llama" ? `runs in llama.cpp on the CPU` : !s.supported ? `<span class="badge warn">not supported</span>` :
     s.loaded ? `in memory: <b>${s.loaded === "edited" ? "workspace" : "original"}</b> weights · ${s.need_gb} GB${lm} <button class="sm" id="chUnload">Unload</button>` :
     `not loaded · loads on first message (${s.need_gb} GB)${lm}`;
   if ($("#chUnload")) $("#chUnload").onclick = async () => { await api("POST", wsUrl("/chat/unload")); refreshChatStatus(); };
-  $("#chSend").disabled = !s.supported;
+  $("#chSend").disabled = !chatReady();
 }
+function chatReady() { return C.engine === "llama" ? !!C.status?.llama?.available : !!C.status?.supported; }
 async function loadHistory() {
   try { C.hist = await api("GET", wsUrl("/traces")); } catch { C.hist = []; }
   $("#chHist").innerHTML = `<option value="">Saved traces (${C.hist.length})…</option><option value="__manage">Manage saved traces (search, delete)…</option>` + C.hist.map(h =>
@@ -1622,19 +1641,19 @@ async function openTrace(id) {
   if (C.busy) return;
   try {
     const t = await api("GET", wsUrl("/trace/" + encodeURIComponent(id)));
-    chatReset(); C.trace = t; C.messages = [...t.messages, { role: "assistant", content: t.reply }];
+    chatReset(); C.engine = "trace"; $("#chEngine").value = "trace"; C.trace = t; C.messages = [...t.messages, { role: "assistant", content: t.reply }];
     $("#chWeights").value = t.weights; renderConv(); renderInsp();
   } catch (e) { toast(e.message, true); }
 }
 async function sendChat() {
   const text = $("#chIn").value.trim();
-  if (!text || C.busy || !C.status?.supported) return;
+  if (!text || C.busy || !chatReady()) return;
   C.messages.push({ role: "user", content: text }); $("#chIn").value = "";
   C.busy = true; C.live = []; C.liveLog = "Starting…"; C.hl = null;
   $("#chSend").disabled = true; $("#chStop").classList.remove("hidden");
   renderConv();
   const body = { messages: C.messages, max_tokens: +$("#chMax").value || 200, temperature: +$("#chTemp").value || 0,
-    thinking: $("#chThink").checked, weights: $("#chWeights").value };
+    thinking: $("#chThink").checked, weights: $("#chWeights").value, engine: C.engine };
   try {
     C.jid = (await api("POST", wsUrl("/chat"), body)).job;
     let since = 0, ss = 0;
@@ -1643,6 +1662,10 @@ async function sendChat() {
       since = j.log_len; ss = j.stream_len; C.live.push(...j.stream);
       if (j.log.length) C.liveLog = j.log[j.log.length - 1];
       if (j.status === "error") throw new Error(j.error);
+      if (j.status === "done" && j.result.engine === "llama") {
+        C.messages.push({ role: "assistant", content: j.result.reply, reasoning: j.result.reasoning, info: j.result });
+        break;
+      }
       if (j.status === "done") {
         C.trace = j.result; C.messages.push({ role: "assistant", content: j.result.reply });
         C.sel = null; C.det = null; C.neu = null; break;
@@ -1669,6 +1692,7 @@ function hlColor(v, max) {
 function renderConv() {
   const el = $("#chConv"); if (!el) return;
   const s = C.status;
+  if (C.engine === "llama") return renderPlainConv(el);
   let h = "";
   if (s && !s.supported) h += `<div class="note warn">${ICON.warn}<div>${esc(s.reason)}</div></div>`;
   if (s && s.supported && s.note && !C.trace) h += `<div class="note info" style="margin-bottom:8px">${ICON.info}<div>${esc(s.note)}</div></div>`;
@@ -1701,6 +1725,22 @@ function renderConv() {
     await api("DELETE", wsUrl("/trace/" + C.trace.id)); chatReset(); renderConv(); renderInsp(); loadHistory(); };
   if (C.busy) el.scrollTop = el.scrollHeight;
 }
+/* llama.cpp chat: text only, nothing to click */
+function renderPlainConv(el) {
+  const s = C.status;
+  const think = t => t ? `<details class="small muted"><summary>Thinking</summary><div style="white-space:pre-wrap">${esc(t)}</div></details>` : "";
+  let h = `<div class="note info" style="margin-bottom:8px">${ICON.info}<div>${s && !s.supported ? esc(s.reason) + " " : ""}Replies come from llama.cpp running the model file. Tokens aren't traced.</div></div>`;
+  h += C.messages.map(m => {
+    const i = m.info, note = i ? `<div class="cstatus">${i.stopped ? "stopped" : "done"} · ${i.timing.n_gen ?? "?"} tokens in ${i.timing.seconds} s${i.finish_reason === "length" ? " · reply cut off at the token limit" : ""}</div>` : "";
+    return `<div class="toks" style="margin-bottom:8px">${think(m.reasoning)}<span class="${m.role === "user" ? "usr" : ""}" style="white-space:pre-wrap">${esc(m.content)}</span>${note}</div>`;
+  }).join("");
+  if (C.busy) {
+    const part = r => C.live.filter(k => !!k.reasoning === r).map(k => k.text).join("");
+    h += `<div class="toks live">${think(part(true))}<span style="white-space:pre-wrap">${esc(part(false))}</span><span class="spin" style="display:inline-block;vertical-align:middle;margin-left:4px"></span></div><div class="cstatus">${esc(C.liveLog)}</div>`;
+  }
+  el.innerHTML = h;
+  if (C.busy) el.scrollTop = el.scrollHeight;
+}
 async function selectToken(i, target) {
   if (!C.trace || C.busy) return;
   if (i === 0) return toast("The first token has nothing before it to predict it");
@@ -1727,6 +1767,7 @@ function dvBar(v, max) {
 }
 function renderInsp() {
   const el = $("#chInsp"); if (!el) return;
+  if (C.engine === "llama") { el.innerHTML = `<h2>Token inspector</h2><p class="small muted">Not available with llama.cpp: it returns text only. Choose <b>Trace here (Python)</b> to see what happens inside, for the model types the tracer supports.</p>`; return; }
   if (!C.trace) { el.innerHTML = `<h2>Token inspector</h2><p class="small muted">After a reply, click a token on the left. You'll see:</p>
     <table class="lp"><tbody>
       <tr><td><b>Candidates</b></td><td class="muted">the model's top guesses and their probabilities</td></tr>
@@ -1816,10 +1857,10 @@ function renderInsp() {
   el.querySelectorAll(".nscale button").forEach(b => b.onclick = () => { C.nscale = b.dataset.m; renderInsp(); });
   el.querySelectorAll("[data-nl]").forEach(tr => tr.onclick = () => pickNeuron(+tr.dataset.nl, +tr.dataset.nj));
   el.querySelectorAll("[data-ex]").forEach(x => x.onclick = () => { const [L, e] = x.dataset.ex.split(",").map(Number), m = d.experts[L];
-    gotoWeights(`blk.${L}.ffn_down_exps.weight`, "row", e * m.D, m.D); });
+    gotoWeights(`blk.${m.blk ?? L}.ffn_down_exps.weight`, "row", e * m.D, m.D); });
   el.querySelectorAll("[data-hout]").forEach(b => b.onclick = () => { const [L, h] = b.dataset.hout.split(",").map(Number), x = hl[L]; gotoWeights(x.out, "col", h * x.out_cols, x.out_cols); });
   el.querySelectorAll("[data-hread]").forEach(b => b.onclick = () => { const [L, h, k] = b.dataset.hread.split(",").map(Number), x = hl[L].reads[k];
-    gotoWeights(x[0], "row", (x[5] || 0) + Math.floor(h / x[3]) * x[2], x[2]); });
+    gotoWeights(x[0], "row", (x[5] || 0) + (x[6] ? h % x[6] : Math.floor(h / x[3])) * x[2], x[2]); });
   el.querySelectorAll("[data-hatt]").forEach(b => b.onclick = () => { const [L, h] = b.dataset.hatt.split(",").map(Number); C.attnL = L; C.attnH = h; showAttention(); renderInsp(); });
   if ($("#attL")) { $("#attL").onchange = e => { C.attnL = +e.target.value; renderInsp(); }; $("#attH").onchange = e => { C.attnH = e.target.value; renderInsp(); }; $("#attShow").onclick = showAttention; }
 }
@@ -1927,8 +1968,10 @@ function neuronRef(L, j) {
   }
   if (j < m.k * m.ffe) {
     const s = Math.floor(j / m.ffe), jl = j % m.ffe, e = m.ids[s];
-    return { expert: e, local: jl, weight: m.w[s], label: `expert ${e} · #${jl}`, links: { down: [`blk.${L}.ffn_down_exps.weight`, "col", jl, e * m.D, m.D],
-      up: [`blk.${L}.ffn_up_exps.weight`, "row", e * m.ffe + jl], gate: [`blk.${L}.ffn_gate_exps.weight`, "row", e * m.ffe + jl] } };
+    const B = m.blk ?? L;                                   // looped models: the layer of the file behind this visit
+    const up = m.fused ? [`blk.${B}.ffn_gate_up_exps.weight`, "row", e * 2 * m.ffe + m.ffe + jl] : [`blk.${B}.ffn_up_exps.weight`, "row", e * m.ffe + jl];
+    const gate = m.fused ? [`blk.${B}.ffn_gate_up_exps.weight`, "row", e * 2 * m.ffe + jl] : [`blk.${B}.ffn_gate_exps.weight`, "row", e * m.ffe + jl];
+    return { expert: e, local: jl, weight: m.w[s], label: `expert ${e} · #${jl}`, links: { down: [`blk.${B}.ffn_down_exps.weight`, "col", jl, e * m.D, m.D], up, gate } };
   }
   const jl = j - m.k * m.ffe;
   return { expert: -1, local: jl, label: `shared · #${jl}`, links: { down: [`blk.${L}.ffn_down_shexp.weight`, "col", jl], up: [`blk.${L}.ffn_up_shexp.weight`, "row", jl], gate: [`blk.${L}.ffn_gate_shexp.weight`, "row", jl] } };
@@ -2067,16 +2110,17 @@ async function importExcel() {
 }
 
 /* ============================== start ============================== */
+const isStudyHash = h => h === "study" || h.startsWith("study:");
 window.addEventListener("beforeunload", e => { if (G.pending.size || codeDirty) { e.preventDefault(); e.returnValue = ""; } });
 $("#path").addEventListener("keydown", e => { if (e.key === "Enter") extract(); });
 window.addEventListener("hashchange", () => {
   const h = decodeURIComponent(location.hash.slice(1));
-  if (h && h !== S.ws) openWS(h); else if (!h && S.ws) showHome();
+  if (isStudyHash(h)) openStudy(h.slice(6) || null); else if (h && h !== S.ws) openWS(h); else if (!h && S.ws) showHome();
 });
 (async () => {
   const list = await loadWorkspaces();
   const h = decodeURIComponent(location.hash.slice(1));
-  if (h && list.some(w => w.name === h)) openWS(h);
+  if (h && list.some(w => w.name === h)) openWS(h);        // a "#study…" address is opened by study.js
 })();
 
 /* ---------------------------------------------------------------- Test tab: run questions, grade, fix wrong answers */
@@ -2419,5 +2463,19 @@ function renderEdits() {
     try { T.edits = await api("DELETE", wsUrl("/fix/" + encodeURIComponent(b.dataset.del))); renderEdits(); refreshBadge(); } catch (e) { toast(e.message, true); } });
 }
 </script>
+<script>
+fetch("/api/app").then(r => r.json()).then(a => {
+  if (!a.packaged) return;
+  const b = document.getElementById("quitApp");
+  b.classList.remove("hidden");
+  b.onclick = async () => {
+    if (!confirm("Quit LLM Decoder? Anything still running is stopped.")) return;
+    await fetch("/api/quit", { method: "POST" });
+    document.body.innerHTML = '<p style="padding:40px">LLM Decoder has stopped. You can close this tab.</p>';
+  };
+});
+</script>
+<script src="/static/study.js"></script>
+<script src="/static/film.js"></script>
 </body>
 </html>

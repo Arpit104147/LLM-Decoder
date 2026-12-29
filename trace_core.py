@@ -10,14 +10,15 @@ What a trace holds, per position t (the model reading token t and predicting tok
   top-k predictions, the probability of the token that really came next, attention/MLP output sizes
 
 From these, `position_detail` works out *direct logit attribution*: how much each neuron, head and layer
-pushed the score of a chosen next token up or down. These pushes add up exactly to that token's score
-(logit), and each one points at concrete weights: neuron j of layer L = column j of blk.L.ffn_down and
+pushed the raw score of a chosen next token up or down. Attribution precedes any final soft-cap,
+and uses the saved float16 activations. For dense layers neuron j = column j of blk.L.ffn_down and
 row j of blk.L.ffn_up / ffn_gate.
 
 Supported architectures are registered in ARCHS. Each is checked against llama.cpp (test_trace.py).
 """
 import base64
 import gc
+import hashlib
 import json
 import math
 import os
@@ -110,16 +111,22 @@ PRE_RULES = {
     "gpt-2": [_GPT2], "mpt": [_GPT2], "olmo": [_GPT2], "jais": [_GPT2],
     "llama-bpe": [_LLAMA3], "llama3": [_LLAMA3], "llama-v3": [_LLAMA3], "smaug-bpe": [_LLAMA3], "dbrx": [_LLAMA3],
     "qwen2": [_QWEN2], "deepseek-r1-qwen": [_QWEN2],
-    "qwen35": [_QWEN35],
-    "gpt-4o": [_GPT4O], "llama4": [_GPT4O],
-    "tekken": [_TEKKEN],
+    "qwen35": [_QWEN35], "qwen4": [_QWEN35],
+    "gpt-4o": [_GPT4O], "llama4": [_GPT4O], "inkling2": [_GPT4O],
+    "tekken": [_TEKKEN], "pixtral": [_TEKKEN],
+    # Number groups align at the right edge (12345 → 12, 345).
+    "tekken-num3": [_TEKKEN.replace(r"|\p{N}|", r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|")],
     "deepseek-v3": _DEEPSEEK3,
     "default": [r"[\p{P}\$\+<=>\^~\|]+", _GPT2, r"\p{N}+", r"[0-9][0-9][0-9]"],
     "falcon": [r"[\p{P}\$\+<=>\^~\|`]+", _GPT2, r"[0-9][0-9][0-9]"],
     "starcoder": [r"\p{N}", _GPT2], "refact": [r"\p{N}", _GPT2], "command-r": [r"\p{N}", _GPT2],
     "smollm": [r"\p{N}", _GPT2], "codeshell": [r"\p{N}", _GPT2], "exaone": [r"\p{N}", _GPT2],
-    "lfm2": [_LLAMA3], "glm4": [_LLAMA3],
+    "lfm2": [_LLAMA3], "glm4": [_LLAMA3], "glm5": [_LLAMA3],
 }
+# llama.cpp's ignore_merges checks a whole pre-tokenized piece first, then
+# falls back to normal BPE if that piece isn't already in the vocabulary.
+_DIRECT_PIECES = {"inkling2", "pixtral", "tekken", "tekken-num3", "qwen4", "glm4", "glm5",
+                  "llama-bpe", "llama3", "llama-v3", "lfm2"}
 # all of them proven identical to llama.cpp (test_trace_arch.py: the Qwen vocabulary plus a probe vocabulary whose
 # merges cross every split point, which catches a wrong rule)
 PRE_VERIFIED = set(PRE_RULES)
@@ -160,7 +167,7 @@ PRE_ALL = PRE_VERIFIED
 class Tokenizer:
     def __init__(self, meta):
         model = meta.get("tokenizer.ggml.model")
-        if model != "gpt2":
+        if model not in ("gpt2", "gemma4"):
             raise ValueError(f"Chat tracing needs a byte-level BPE tokenizer (GGUF type 'gpt2'); this model uses {model!r}.")
         self.tokens = meta["tokenizer.ggml.tokens"]
         self.types = meta.get("tokenizer.ggml.token_type") or [1] * len(self.tokens)
@@ -172,13 +179,19 @@ class Tokenizer:
         special = sorted((t for t, ty in zip(self.tokens, self.types) if ty in (3, 4) and t), key=len, reverse=True)
         self.special_rx = re.compile("(" + "|".join(map(re.escape, special)) + ")") if special else None
         self.byte_enc = {b: c for c, b in ic._BYTE_DEC.items()}
-        self.pre = _pre_rule(meta.get("tokenizer.ggml.pre"))
+        pre = meta.get("tokenizer.ggml.pre")
+        self.pre = _pre_rule(pre) if model == "gpt2" else [re.compile(r"\n+")]
+        self.direct_pieces = pre in _DIRECT_PIECES
         self.cache = {}
         self.eos = meta.get("tokenizer.ggml.eos_token_id")
-        self.bos = meta.get("tokenizer.ggml.bos_token_id") if meta.get("tokenizer.ggml.add_bos_token") else None
+        self.bos = meta.get("tokenizer.ggml.bos_token_id") if meta.get(
+            "tokenizer.ggml.add_bos_token", pre in {"tekken", "tekken-num3", "pixtral"}) else None
+        self.eot = meta.get("tokenizer.ggml.eot_token_id")
         self.texts = [self.piece(i) for i in range(len(self.tokens))]
 
     def _bpe(self, word):
+        if self.direct_pieces and word in self.ids:
+            return [self.ids[word]]
         if word in self.cache:
             return self.cache[word]
         parts = list(word)
@@ -232,7 +245,80 @@ class Tokenizer:
         return bs.decode("utf-8", errors="replace")
 
     def is_stop(self, i):
-        return i == self.eos or self.types[i] == 3 and self.tokens[i] in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end|>", "</s>")
+        return i == self.eos or i == getattr(self, "eot", None) or self.types[i] == 3 and self.tokens[i] in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end|>", "</s>")
+
+
+class Gemma4Tokenizer(Tokenizer):
+    """Gemma 4 uses ranked BPE on Unicode symbols, with spaces escaped as ▁.
+    Newline runs are their own pieces, and missing symbols fall back to UTF-8 bytes.
+    """
+    def __init__(self, meta):
+        super().__init__(meta)
+        self.unk = meta.get("tokenizer.ggml.unknown_token_id", 0)
+        self.byte_ids = [self.ids.get(f"<0x{b:02X}>", self.unk) for b in range(256)]
+
+    def _merge(self, word):
+        # Unlike byte BPE's short words, a piece can span a whole paragraph.
+        # A heap keeps the next merge local to just the neighbors that changed.
+        import heapq
+        if word.startswith("\n") and word in self.ids:
+            return [self.ids[word]]
+        parts = list(word)
+        n = len(parts)
+        prev, nxt = list(range(-1, n - 1)), list(range(1, n + 1))
+        heap = []
+
+        def offer(i):
+            if i >= 0 and nxt[i] < n:
+                j = nxt[i]
+                rank = self.ranks.get((parts[i], parts[j]))
+                if rank is not None:
+                    heapq.heappush(heap, (rank, i, j))
+
+        for i in range(n):
+            offer(i)
+        while heap:
+            rank, i, j = heapq.heappop(heap)
+            if not parts[i] or nxt[i] != j or self.ranks.get((parts[i], parts[j])) != rank:
+                continue
+            parts[i] += parts[j]
+            parts[j] = ""
+            nxt[i] = nxt[j]
+            if nxt[i] < n:
+                prev[nxt[i]] = i
+            offer(prev[i])
+            offer(i)
+        out = []
+        for p in parts:
+            if not p:
+                continue
+            if p in self.ids:
+                out.append(self.ids[p])
+            else:
+                out.extend(self.byte_ids[b] for b in p.encode())
+        return out
+
+    def encode(self, text, special=True):
+        out = []
+        chunks = self.special_rx.split(text) if special and self.special_rx else [text]
+        for i, chunk in enumerate(chunks):
+            if i % 2:
+                out.append(self.ids[chunk])
+            elif chunk:
+                for word in _split(chunk.replace(" ", "▁"), self.pre):
+                    out.extend(self._merge(word))
+        return out
+
+    def piece(self, i):
+        return SPMTokenizer.piece(self, i)
+
+    def decode(self, ids):
+        return SPMTokenizer.decode(self, ids)
+
+    add_prefix = False
+
+    def is_stop(self, i):
+        return super().is_stop(i) or self.tokens[i] in ("<eos>", "<turn|>", "<|tool_response>")
 
 
 class SPMTokenizer(Tokenizer):
@@ -406,7 +492,7 @@ class RwkvTokenizer(Tokenizer):
         return b"".join(self.tokens[i].encode() if self.types[i] in (3, 4) else self.raw[i] for i in ids).decode("utf-8", errors="replace")
 
 
-TOKENIZERS = {"gpt2": Tokenizer, "llama": SPMTokenizer, "rwkv": RwkvTokenizer}
+TOKENIZERS = {"gpt2": Tokenizer, "llama": SPMTokenizer, "rwkv": RwkvTokenizer, "gemma4": Gemma4Tokenizer}
 
 
 def make_tokenizer(meta):
@@ -570,7 +656,8 @@ def _load(ws, which, log):
     if which == "original":
         tmap = {t.name: t for t in reader.tensors}
         for i, n in enumerate(names):
-            T[n] = np.ascontiguousarray(core.full_tensor(tmap[n]), dtype=np.float32)
+            a = core.full_tensor(tmap[n])
+            T[n] = np.ascontiguousarray(a, dtype=np.float32).reshape(_unpadded(a.shape))
             if i % 40 == 0:
                 log(f"Loading weights {i + 1}/{len(names)}…")
     else:
@@ -579,6 +666,7 @@ def _load(ws, which, log):
         w._pending = edits
         for i, n in enumerate(names):
             T[n] = np.ascontiguousarray(w[n], dtype=np.float32)
+            T[n] = T[n].reshape(_unpadded(T[n].shape))
             w._cache.pop(n, None)
             if i % 40 == 0:
                 log(f"Loading weights {i + 1}/{len(names)}…")
@@ -604,6 +692,51 @@ class ExpertSlices:
 
     def __getitem__(self, e):
         return self.owner._get_slice(self.name, int(e))
+
+
+def _unpadded(shape):
+    """Drop the leading 1s some files pad every shape with (4-D, e.g. 1×1×6144×4 for a 6144×4 matrix)."""
+    shape = tuple(int(x) for x in shape)
+    if len(shape) == 4:
+        while len(shape) > 1 and shape[0] == 1:
+            shape = shape[1:]
+    return shape
+
+
+def _apply_scale(arr, scale, expert=None, experts=None):
+    """Multiply in the "<name>.scale" a file may store beside a weight (NVFP4, some QAT files), as llama.cpp does
+    inside its matrix product: one number, one per output row, one per expert, or one per expert and row.
+    With expert given, arr is that expert's matrix out of `experts`."""
+    s = np.asarray(scale, np.float32).reshape(-1)
+    if s.size == 1:
+        return arr * s[0]
+    if expert is not None:
+        return arr * s[expert] if s.size == experts else arr * s.reshape(experts, -1)[expert][:, None]
+    if arr.ndim == 3:
+        return arr * (s[:, None, None] if s.size == arr.shape[0] else s.reshape(arr.shape[0], -1)[:, :, None])
+    return arr * s[:, None]
+
+
+def _scale_fits(shape, size):
+    """Can _apply_scale handle a scale of `size` numbers for a weight of this shape?"""
+    if size == 1:
+        return True
+    if len(shape) == 2:
+        return size == shape[0]
+    return len(shape) == 3 and size in (shape[0], shape[0] * shape[1])
+
+
+def _scale_names(T, name):
+    """The scale tensors stored for weight `name` that apply as a multiplier. (llama.cpp applies them inside matrix
+    products, so not to the lookup tables, whose rows are picked rather than multiplied.)"""
+    if not name.endswith(".weight") or name.endswith("token_embd.weight"):
+        return []
+    base = name[:-len(".weight")]
+    found = [n for n in (base + ".scale", base + ".input_scale") if n in T]
+    if not found:
+        return []
+    shape = T.shapes[name] if hasattr(T, "shapes") else T[name].shape
+    return [n for n in found if _scale_fits(shape, int(np.prod(T.shapes[n] if hasattr(T, "shapes") else T[n].shape)))]
 
 
 class LazyWeights:
@@ -639,6 +772,11 @@ class LazyWeights:
         a = core._decode(data, t.tensor_type)
         return np.ascontiguousarray(a, dtype=np.float32)
 
+    def _scales(self, name, arr, expert=None):
+        for n in _scale_names(self, name):
+            arr = _apply_scale(arr, self[n], expert, self.shapes[name][0]).astype(np.float32, copy=False)
+        return arr
+
     def __getitem__(self, name):
         if name in self.pinned:
             return self.pinned[name]
@@ -657,7 +795,7 @@ class LazyWeights:
         ed = self.pending.get(name)
         if ed:
             arr = core._apply_flat(arr.copy(), ed).astype(np.float32, copy=False)
-        return self._remember(key, arr)
+        return self._remember(key, self._scales(name, arr))
 
     def _get_slice(self, name, e):
         if name in self.pinned:
@@ -668,18 +806,19 @@ class LazyWeights:
             self.cache[key] = arr
             return arr
         t, shape = self.ot[name], self.shapes[name]
-        arr = self._decode(t, t.data[e]).reshape(shape[1:])
+        data = t.data.reshape(_unpadded(t.data.shape))
+        arr = self._decode(t, data[e]).reshape(shape[1:])
         ed = self.pending.get(name)
         if ed:
             per = int(np.prod(shape[1:]))
             sub = {k - e * per: v for k, v in ed.items() if e * per <= k < (e + 1) * per}
             if sub:
                 arr = core._apply_flat(arr.copy(), sub).astype(np.float32, copy=False)
-        return self._remember(key, arr)
+        return self._remember(key, self._scales(name, arr, e))
 
 
 def _natural_shape(t):
-    return tuple(int(x) for x in reversed([int(v) for v in t.shape]))
+    return _unpadded(reversed([int(v) for v in t.shape]))
 
 
 def _load_lazy(ws, which, log):
@@ -701,7 +840,7 @@ def _load_lazy(ws, which, log):
     meta["_edited_tensors"] = sorted(modified)
     log(f"Low-memory mode: {len(pinned)} tensor(s) held whole for edit_weights.py, grid edits applied on unpacking")
     return LazyWeights({e["name"]: ot[e["orig"]] for e in man if e["name"] in names}, names,
-                       {e["name"]: tuple(e["numpy_shape"]) for e in man}, pending=edits, pinned=pinned), meta
+                       {e["name"]: _unpadded(e["numpy_shape"]) for e in man}, pending=edits, pinned=pinned), meta
 
 
 def _sizes(ws):
@@ -710,6 +849,7 @@ def _sizes(ws):
     meta = core.load_user_metadata(d)
     arch = meta.get("general.architecture")
     E, k = meta.get(f"{arch}.expert_count") or 0, meta.get(f"{arch}.expert_used_count") or 0
+    k = max(k) if isinstance(k, list) else k                 # may differ per layer
     total = active = 0
     for e in core.load_manifest(d):
         if e["name"].startswith(("v.", "a.", "mm.")):
@@ -798,7 +938,8 @@ def _gelu(x):
     return np.where(x <= -10.0, np.float32(0), np.where(x >= 10.0, x, y)).astype(np.float32)
 
 
-ACTS = {"silu": _silu, "gelu": _gelu, "relu": lambda x: np.maximum(x, 0), "relu2": lambda x: np.square(np.maximum(x, 0))}
+ACTS = {"silu": _silu, "gelu": _gelu, "relu": lambda x: np.maximum(x, 0), "relu2": lambda x: np.square(np.maximum(x, 0)),
+        "relu2_16": lambda x: np.square(np.maximum(16.0 * np.tanh(x / 16.0), 0))}   # NemoChonk: ReLU softly capped at 16
 
 
 class Model:
@@ -904,11 +1045,15 @@ class Model:
         b = self.w(L, name + ".bias")
         return y + b if b is not None else y
 
+    def rope_dims(self, L):
+        return self.n_rot
+
     def rope(self, x, pos, L):
-        if not self.uses_rope(L) or self.n_rot == 0:
+        n_rot = self.rope_dims(L)
+        if not self.uses_rope(L) or n_rot == 0:
             return x
-        half = self.n_rot // 2
-        inv = self.rope_base(L) ** (-np.arange(half, dtype=np.float64) * 2.0 / self.n_rot)
+        half = n_rot // 2
+        inv = self.rope_base(L) ** (-np.arange(half, dtype=np.float64) * 2.0 / n_rot)
         ff = self.rope_factors(L)
         if ff is not None:
             inv = inv / ff[:half].astype(np.float64)
@@ -916,8 +1061,8 @@ class Model:
         if y:
             ext = np.asarray(pos, dtype=np.float64)[:, None] * inv[None, :]               # theta_extrap
             fs = y["freq_scale"]
-            corr = lambda beta: self.n_rot * math.log(y["n_ctx_orig"] / (beta * 2 * math.pi)) / (2 * math.log(self.rope_base(L)))
-            lo, hi = max(0.0, math.floor(corr(y["beta_fast"]))), min(self.n_rot - 1.0, math.ceil(corr(y["beta_slow"])))
+            corr = lambda beta: n_rot * math.log(y["n_ctx_orig"] / (beta * 2 * math.pi)) / (2 * math.log(self.rope_base(L)))
+            lo, hi = max(0.0, math.floor(corr(y["beta_fast"]))), min(n_rot - 1.0, math.ceil(corr(y["beta_slow"])))
             ramp = (1 - np.clip((np.arange(half) - lo) / max(0.001, hi - lo), 0, 1)) * y["ext_factor"]
             ang = ext * fs * (1 - ramp) + ext * ramp
             msc = self.yarn_attn_factor(L) * ((1.0 + 0.1 * math.log(1.0 / fs)) if y["ext_factor"] else 1.0)
@@ -928,11 +1073,11 @@ class Model:
         sin = (np.sin(ang) * msc).astype(np.float32)[:, None, :]
         out = x.copy()
         if self.rope_style == "neox":
-            a, b = x[..., :half], x[..., half:self.n_rot]
-            out[..., :half], out[..., half:self.n_rot] = a * cos - b * sin, b * cos + a * sin
+            a, b = x[..., :half], x[..., half:n_rot]
+            out[..., :half], out[..., half:n_rot] = a * cos - b * sin, b * cos + a * sin
         else:
-            a, b = x[..., 0:self.n_rot:2], x[..., 1:self.n_rot:2]
-            out[..., 0:self.n_rot:2], out[..., 1:self.n_rot:2] = a * cos - b * sin, b * cos + a * sin
+            a, b = x[..., 0:n_rot:2], x[..., 1:n_rot:2]
+            out[..., 0:n_rot:2], out[..., 1:n_rot:2] = a * cos - b * sin, b * cos + a * sin
         return out
 
     def rope_factors(self, L):
@@ -955,14 +1100,17 @@ class Model:
         else:
             q, k, v = self.lin(h, L, "attn_q"), self.lin(h, L, "attn_k"), self.lin(h, L, "attn_v")
         qn, kn = self.w(L, "attn_q_norm.weight"), self.w(L, "attn_k_norm.weight")
-        if qn is not None and qn.shape[0] == H * hd:                 # norm over all heads at once (OLMo 2, OLMoE)
+        # each norm is applied once: with a single head "all heads at once" and "per head" have the same size
+        q_whole = qn is not None and qn.ndim == 1 and qn.shape[0] == H * hd
+        k_whole = kn is not None and kn.ndim == 1 and kn.shape[0] == KV * hd
+        if q_whole:                                                  # norm over all heads at once (OLMo 2, OLMoE)
             q = self._qk_norm(q, qn, self.w(L, "attn_q_norm.bias"))
-        if kn is not None and kn.shape[0] == KV * hd:
+        if k_whole:
             k = self._qk_norm(k, kn, self.w(L, "attn_k_norm.bias"))
         q, k, v = q.reshape(n, H, hd), k.reshape(n, KV, hd), v.reshape(n, KV, vd)
-        if qn is not None and qn.shape[-1] == hd:                    # per-head norm (Qwen3, Gemma 3; 2D = own weights per head, Command-R+)
+        if not q_whole and qn is not None and qn.shape[-1] == hd:    # per-head norm (Qwen3, Gemma 3; 2D = own weights per head, Command-R+)
             q = self._qk_norm(q, qn, self.w(L, "attn_q_norm.bias"))
-        if kn is not None and kn.shape[-1] == hd:
+        if not k_whole and kn is not None and kn.shape[-1] == hd:
             k = self._qk_norm(k, kn, self.w(L, "attn_k_norm.bias"))
         return q, k, v, None
 
@@ -1015,6 +1163,40 @@ class Model:
     def extra_mask(self, L, qp, kp):
         return None
 
+    def attend_shared(self, L, q, pos, st, rec):
+        """Attention of a layer without its own KV: queries against the source layer's cache (kv_source)."""
+        S = st.L[self.kv_source(L)]
+        H, KV = q.shape[1], S["K"].shape[1]
+        r = H // KV
+        Kr, Vr = np.repeat(S["K"], r, axis=1), np.repeat(S["V"], r, axis=1)
+        s = np.matmul(q.transpose(1, 0, 2), Kr.transpose(1, 2, 0)) * np.float32(self.attn_scale)
+        kp, qp = S["P"][None, :], np.asarray(pos)[:, None]
+        mask = kp > qp
+        if self.swa_l[L] and self.swa:
+            mask |= (qp - kp) >= self.swa
+        p = _softmax_rows(np.where(mask[None], -np.inf, s))
+        if not getattr(rec, "null", False):
+            _record_attention(rec, L, p)
+        return np.matmul(p, Vr.transpose(1, 0, 2)).transpose(1, 0, 2).astype(np.float32)
+
+    def table_rows(self, name, ids):
+        """The rows of a lookup table for these token ids (in low-memory mode only those rows are unpacked)."""
+        T = self.T
+        if isinstance(T, LazyWeights) and name not in T.pinned:
+            t = T.ot[name]
+            data = t.data.reshape(_unpadded(t.data.shape))
+            return T._decode(t, data[np.asarray(ids)]).reshape(len(ids), -1)
+        return T[name][np.asarray(ids)]
+
+    def per_layer_inputs(self, x0, ids, width):
+        """Gemma's per-layer embeddings: each layer gets its own small vector, from a second lookup table plus a
+        projection of the token's embedding."""
+        n = len(ids)
+        table = self.table_rows("per_layer_token_embd.weight", ids).reshape(n, -1, width) * np.float32(math.sqrt(width))
+        proj = x0 @ self.T["per_layer_model_proj.weight"].T * np.float32(1.0 / math.sqrt(self.D))
+        proj = _rms(proj.reshape(n, -1, width), self.T["per_layer_proj_norm.weight"], self.eps)
+        return ((proj + table) * np.float32(1.0 / math.sqrt(2.0))).astype(np.float32)
+
     def mixer(self, L, h, pos, st, rec):
         q, k, v, gate = self.qkv(L, h)
         q, k = self.rope(q, pos, L), self.rope(k, pos, L)
@@ -1062,14 +1244,22 @@ class Model:
         norm = self.g("expert_weights_norm")
         return gating, self.moe_norm if norm is None else bool(norm), float(self.g("expert_weights_scale") or 0) or 1.0
 
+    bias_on_logits = False          # the selection bias (exp_probs_b) is added to the router's logits, not its weights
+
+    def shared_input(self, L, h):
+        return h
+
+    def router_logits(self, L, h):
+        return self.lin(h, L, "ffn_gate_inp")
+
     def moe(self, L, h, rec):
         """Router → top-k experts → weighted sum of their MLPs (+ shared expert). Activations returned are the
         chosen experts' neurons, slot by slot (slot 0 = highest weight), then the shared expert's."""
         f = ACTS[self.act]
         n = h.shape[0]
-        k = int(self.g("expert_used_count") or 2)
+        k = int(_per(self.g("expert_used_count"), L) or 2)
         gating, norm, scale = self.moe_params()
-        logits = self.lin(h, L, "ffn_gate_inp")                               # [n, E]
+        logits = self.router_logits(L, h)                                     # [n, E]
         if gating == "sigmoid":
             probs = _sigmoid(logits)
         elif gating == "softmax":
@@ -1077,7 +1267,7 @@ class Model:
         else:
             probs = logits
         if self.w(L, "exp_probs_b.bias") is not None:
-            sel = probs + self.w(L, "exp_probs_b.bias")
+            sel = (logits if self.bias_on_logits else probs) + self.w(L, "exp_probs_b.bias")
         elif gating == "sigmoid":
             sel = logits            # same order as the sigmoid, but no float32 ties where the sigmoid saturates at 1.0
         else:
@@ -1092,26 +1282,39 @@ class Model:
         wts = (wts * np.float32(scale)).astype(np.float32)
         G, U, Dn = self.w(L, "ffn_gate_exps.weight"), self.w(L, "ffn_up_exps.weight"), self.w(L, "ffn_down_exps.weight")
         bG, bU, bD = self.w(L, "ffn_gate_exps.bias"), self.w(L, "ffn_up_exps.bias"), self.w(L, "ffn_down_exps.bias")
-        ffe = U.shape[1]
+        fused = self.w(L, "ffn_gate_up_exps.weight")          # one matrix per expert: gate rows, then up rows
+        ffe = U.shape[1] if fused is None else fused.shape[1] // 2
         acts = np.zeros((n, k, ffe), np.float32)
-        out = np.zeros((n, self.D), np.float32)
+        latent = self.w(L, "ffn_latent_down.weight")          # experts may work on a narrower copy of the vector
+        inp = h if latent is None else h @ latent.T
+        out = np.zeros((n, self.D if latent is None else latent.shape[0]), np.float32)
         for e in np.unique(idx):
             rows, slots = np.nonzero(idx == e)
-            x = h[rows]
+            x = inp[rows]
             if self.moe_weight_before:                                       # Llama 4: weight scales the expert's input
                 x = x * wts[rows, slots][:, None]
-            u = x @ U[e].T + (bU[e] if bU is not None else 0)
-            if G is not None:
-                a = self.expert_act(x @ G[e].T + (bG[e] if bG is not None else 0), u)
+            if fused is None:
+                Ge, Ue = None if G is None else G[e], U[e]
+            else:
+                both = fused[e]
+                Ge, Ue = both[:ffe], both[ffe:]
+            u = x @ Ue.T + (bU[e] if bU is not None else 0)
+            if Ge is not None:
+                a = self.expert_act(x @ Ge.T + (bG[e] if bG is not None else 0), u)
             else:
                 a = f(u)
             acts[rows, slots] = a
             y = a @ Dn[e].T + (bD[e] if bD is not None else 0)
             out[rows] += y if self.moe_weight_before else wts[rows, slots][:, None] * y
+        if latent is not None:
+            routed = self.w(L, "ffn_routed_norm.weight")
+            if routed is not None:
+                out = _rms(out, routed, self.eps)
+            out = out @ self.w(L, "ffn_latent_up.weight").T
         act = acts.reshape(n, k * ffe)
         sg = np.ones(n, np.float32)
         if self.w(L, "ffn_up_shexp.weight") is not None:
-            sa, so = self.dense_ffn(L, h, "_shexp")
+            sa, so = self.dense_ffn(L, self.shared_input(L, h), "_shexp")
             gi = self.w(L, "ffn_gate_inp_shexp.weight")
             if gi is not None:                                                # Qwen2-MoE: a sigmoid gate on the shared expert
                 sg = _sigmoid(h @ gi.reshape(-1)).astype(np.float32)
@@ -1146,9 +1349,11 @@ class Model:
         out = {}
         for L in range(self.n_layer):
             if self.is_moe(L):
-                U, ds = self.w(L, "ffn_up_exps.weight"), self.w(L, "ffn_down_shexp.weight")
-                out[L] = {"E": int(U.shape[0]), "k": int(self.g("expert_used_count") or 2), "ffe": int(U.shape[1]),
-                          "ffs": int(ds.shape[1]) if ds is not None else 0, "D": self.D}
+                fused = self.w(L, "ffn_gate_up_exps.weight")
+                U, ds = self.w(L, "ffn_up_exps.weight") if fused is None else fused, self.w(L, "ffn_down_shexp.weight")
+                out[L] = {"E": int(U.shape[0]), "k": int(_per(self.g("expert_used_count"), L) or 2),
+                          "ffe": int(U.shape[1]) // (1 if fused is None else 2),
+                          "ffs": int(ds.shape[1]) if ds is not None else 0, "D": self.D, "fused": fused is not None}
         return out
 
     # ---- the layer stack
@@ -1811,6 +2016,15 @@ class NemotronH(SSM):
         return x + m, act, np.zeros((x.shape[0], 1, self.D), np.float32), np.zeros_like(x), m, one, one
 
 
+class NemotronHMoe(NemotronH):
+    """NemotronH whose MLP layers are a mixture of experts without a gate (squared ReLU), picked by a sigmoid router
+    plus a per-expert bias, beside a shared expert. Nemotron 3.5 Bolt also runs the experts on a narrower "latent" copy
+    of the vector (ffn_latent_down / ffn_latent_up) and gives each layer its own number of experts."""
+
+    def moe_params(self):
+        return ("sigmoid", *super().moe_params()[1:])
+
+
 class FalconH1(SSM):
     """TII Falcon-H1: in every layer attention and Mamba 2 read the same normed input side by side and both
     outputs are added; then the MLP. (Its µP multipliers are folded into the weights when the GGUF is made.)
@@ -2062,13 +2276,6 @@ class Gemma3n(Model):
         return [("sliding attention" if self.swa_l[L] else "attention") + ("" if self.has_kv(L) else " (shared KV)")
                 for L in range(self.n_layer)]
 
-    def _rows(self, name, ids):
-        T = self.T
-        if isinstance(T, LazyWeights) and name not in T.pinned:
-            t = T.ot[name]
-            return T._decode(t, t.data[np.asarray(ids)]).reshape(len(ids), -1)
-        return T[name][np.asarray(ids)]
-
     def _router(self, L, x):
         r = _rms(x, self.w(L, "altup_router_norm.weight"), self.eps) * np.float32(1.0 / self.D)
         return np.tanh(r @ self.w(L, "altup_router.weight").T)                       # [n, A]
@@ -2076,22 +2283,6 @@ class Gemma3n(Model):
     @staticmethod
     def _match_mag(y, target):
         return y * (target / np.sqrt(np.sum(y * y, -1, keepdims=True)))
-
-    def attend_shared(self, L, q, pos, rec):
-        """Attention of a layer without its own KV: queries against the source layer's cache."""
-        S = self._st.L[self.kv_source(L)]
-        H, KV = q.shape[1], S["K"].shape[1]
-        r = H // KV
-        Kr, Vr = np.repeat(S["K"], r, axis=1), np.repeat(S["V"], r, axis=1)
-        s = np.matmul(q.transpose(1, 0, 2), Kr.transpose(1, 2, 0)) * np.float32(self.attn_scale)
-        kp, qp = S["P"][None, :], np.asarray(pos)[:, None]
-        mask = kp > qp
-        if self.swa_l[L] and self.swa:
-            mask |= (qp - kp) >= self.swa
-        p = _softmax_rows(np.where(mask[None], -np.inf, s))
-        if not getattr(rec, "null", False):
-            _record_attention(rec, L, p)
-        return np.matmul(p, Vr.transpose(1, 0, 2)).transpose(1, 0, 2).astype(np.float32)
 
     def attention(self, L, h, pos, st, rec):
         n, H, KV, hd = h.shape[0], self.n_head_l[L], self.n_kv_l[L], self.hd
@@ -2103,7 +2294,7 @@ class Gemma3n(Model):
             k = self.rope(k, pos, L)
             o = self.attend(L, q.astype(np.float32), k.astype(np.float32), v.astype(np.float32), pos, st, rec)
         else:
-            o = self.attend_shared(L, q.astype(np.float32), pos, rec)
+            o = self.attend_shared(L, q.astype(np.float32), pos, self._st, rec)
         return self.lin(o.reshape(n, -1), L, "attn_output"), o
 
     def forward(self, ids, st, rec):
@@ -2112,10 +2303,7 @@ class Gemma3n(Model):
         pos = np.arange(st.pos, st.pos + n)
         x0 = self.embed(ids)
         Lc = self.n_layer
-        ple = self._rows("per_layer_token_embd.weight", ids).reshape(n, Lc, self.dpl) * np.float32(math.sqrt(self.dpl))
-        proj = (x0 @ self.T["per_layer_model_proj.weight"].T * np.float32(1.0 / math.sqrt(D))).reshape(n, Lc, self.dpl)
-        proj = _rms(proj, self.T["per_layer_proj_norm.weight"], self.eps)
-        ple = ((proj + ple) * np.float32(1.0 / math.sqrt(2.0))).astype(np.float32)
+        ple = self.per_layer_inputs(x0, ids, self.dpl)
         mag = np.sqrt(np.sum(x0 * x0, -1, keepdims=True))
         ap = self.T["altup_proj.weight"]
         X = np.stack([x0] + [self._match_mag(x0 @ ap[i].T, mag) for i in range(A - 1)]).astype(np.float32)   # [A, n, D]
@@ -2180,6 +2368,295 @@ class Gemma3n(Model):
         return self.final(cur)
 
 
+class Gemma4(Model):
+    """Gemma 4 (llama.cpp's gemma4 graph):
+      - sliding-window layers and global layers have different head widths, rope widths and rope bases; global layers
+        also scale the rope frequencies with rope_freqs, and the last layers may reuse an earlier layer's key/value cache;
+      - q and k RMS norm with weights, v without; attention scale 1; a norm after attention and after the MLP;
+      - MoE layers run a dense MLP beside the experts, each on its own norm of the same vector, and add the two; the
+        router reads that vector normed, divided by √width and scaled per number (ffn_gate_inp.scale);
+      - small models also feed each layer its own per-layer embedding; a learned number scales each layer's output.
+    Attribution is approximate here (two MLPs share one output norm, and the layer scale)."""
+    rope_style, act, emb_scale_sqrt, moe_norm = "neox", "gelu", True, True
+    attribution_exact = False
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        g = self.g
+        self.attn_scale = 1.0
+        self.hd_swa = int(g("attention.key_length_swa") or self.hd)
+        self.n_rot_swa = int(g("rope.dimension_count_swa") or self.n_rot)
+        self.kv_from_start = self.n_layer - int(g("attention.shared_kv_layers") or 0)
+        self.dpl = int(g("embedding_length_per_layer_input") or 0)
+
+    def has_kv(self, L):
+        return L < self.kv_from_start
+
+    def kv_source(self, L):
+        return L if self.has_kv(L) else self.kv_from_start - (2 if self.swa_l[L] else 1)
+
+    def kinds(self):
+        return [("sliding attention" if self.swa_l[L] else "attention") + ("" if self.has_kv(L) else " (shared KV)")
+                for L in range(self.n_layer)]
+
+    def head_dim(self, L):
+        return self.hd_swa if self.swa_l[L] else self.hd
+
+    def rope_dims(self, L):
+        return self.n_rot_swa if self.swa_l[L] else self.n_rot
+
+    def rope_factors(self, L):
+        return None if self.swa_l[L] else self.freq_factors
+
+    def head_layout(self, L):
+        H, KV, hd = self.n_head_l[L], self.n_kv_l[L], self.head_dim(L)
+        r = max(1, H // max(1, KV))
+        reads = [[f"blk.{L}.attn_q.weight", "rows", hd, 1, "query"]]
+        if self.has_kv(L):
+            v = "attn_v" if self.w(L, "attn_v.weight") is not None else "attn_k"
+            reads += [[f"blk.{L}.attn_k.weight", "rows", hd, r, f"key (shared by {r})"],
+                      [f"blk.{L}.{v}.weight", "rows", hd, r, f"value (shared by {r})"]]
+        return {"kind": "attention", "out": f"blk.{L}.attn_output.weight", "out_cols": hd, "reads": reads}
+
+    def mixer(self, L, h, pos, st, rec):
+        n, H, KV, hd = h.shape[0], self.n_head_l[L], self.n_kv_l[L], self.head_dim(L)
+        q = _rms(self.lin(h, L, "attn_q").reshape(n, H, hd), self.w(L, "attn_q_norm.weight"), self.eps)
+        q = self.rope(q, pos, L).astype(np.float32)
+        if self.has_kv(L):
+            k = self.lin(h, L, "attn_k")
+            v = self.lin(h, L, "attn_v") if self.w(L, "attn_v.weight") is not None else k   # no attn_v: K is V
+            v = _rms(v.reshape(n, KV, hd), None, self.eps)
+            k = self.rope(_rms(k.reshape(n, KV, hd), self.w(L, "attn_k_norm.weight"), self.eps), pos, L)
+            o = self.attend(L, q, k.astype(np.float32), v.astype(np.float32), pos, st, rec)
+        else:
+            o = self.attend_shared(L, q, pos, st, rec)
+        return self.lin(o.reshape(n, -1), L, "attn_output"), o
+
+    def embed(self, ids):
+        x = super().embed(ids)
+        self.ple = self.per_layer_inputs(x, ids, self.dpl) if self.dpl else None
+        return x
+
+    def router_logits(self, L, h):
+        x = _rms(self.router_in, None, self.eps) * np.float32(1.0 / math.sqrt(self.D))
+        return (x * self.T[f"blk.{L}.ffn_gate_inp.scale"]) @ self.w(L, "ffn_gate_inp.weight").T
+
+    def block(self, L, x, pos, st, rec):
+        norm = lambda y, name: _rms(y, self.w(L, name + ".weight"), self.eps)
+        a, hv = self.mixer(L, norm(x, "attn_norm"), pos, st, rec)
+        a, a_div = self._post(a, f"blk.{L}.post_attention_norm.weight")
+        x = (x + a).astype(np.float32)
+        if self.is_moe(L):
+            dense = norm(self.dense_ffn(L, norm(x, "ffn_norm"))[1], "post_ffw_norm_1")
+            self.router_in = x
+            act, experts = self.moe(L, norm(x, "pre_ffw_norm_2"), rec)
+            m = (dense + norm(experts, "post_ffw_norm_2")).astype(np.float32)
+        else:
+            act, m = self.ffn(L, norm(x, "ffn_norm"), rec)
+        m, m_div = self._post(m, f"blk.{L}.post_ffw_norm.weight")
+        x = x + m
+        if self.ple is not None:
+            y = _gelu(x @ self.w(L, "inp_gate.weight").T) * self.ple[:, L]
+            x = x + norm(y @ self.w(L, "proj.weight").T, "post_norm")
+        scale = self.w(L, "layer_output_scale.weight")
+        if scale is not None:
+            x = x * scale.reshape(-1)[0]
+        return x.astype(np.float32), act, hv, a, m, a_div, m_div
+
+
+class StreamModel(Model):
+    """Models whose layers read from and write to several parallel copies ("streams") of the hidden vector
+    (hyper-connections), instead of adding to one. Subclasses give stream_layer and read_head.
+    Attribution is approximate: a layer's output reaches the score through the later mixing of the streams."""
+    attribution_exact = False
+    n_streams = 3
+
+    def forward(self, ids, st, rec):
+        n = len(ids)
+        pos = np.arange(st.pos, st.pos + n)
+        X = np.repeat(self.embed(ids)[None], self.n_streams, 0)          # [streams, n, D]
+        resid = [self.read_head(X).astype(np.float16)]
+        acts, heads, a_vec, m_vec, a_norm, m_norm = [], [], [], [], [], []
+        for L in range(self.n_layer):
+            X, act, hv, a, m = self.stream_layer(L, X, pos, st, rec)
+            resid.append(self.read_head(X).astype(np.float16))
+            acts.append(act.astype(np.float16))
+            heads.append(np.asarray(hv).reshape(n, -1).astype(np.float16))
+            a_vec.append(a.astype(np.float16))
+            m_vec.append(m.astype(np.float16))
+            a_norm.append(np.linalg.norm(a, axis=-1))
+            m_norm.append(np.linalg.norm(m, axis=-1))
+            check_stop()
+        out = self.read_head(X)
+        st.pos += n
+        one = np.ones((n, self.n_layer), np.float32)
+        aw, hw = max(a.shape[1] for a in acts), max(h.shape[1] for h in heads)
+        rec.add("resid", np.stack(resid, 1))
+        rec.add("act", np.stack([np.pad(a, ((0, 0), (0, aw - a.shape[1]))) for a in acts], 1))
+        rec.add("heads", np.stack([np.pad(h, ((0, 0), (0, hw - h.shape[1]))) for h in heads], 1))
+        rec.add("a_vec", np.stack(a_vec, 1))
+        rec.add("m_vec", np.stack(m_vec, 1))
+        rec.add("a_div", one)
+        rec.add("m_div", one)
+        rec.add("attn_norm", np.stack(a_norm, 1).astype(np.float32))
+        rec.add("mlp_norm", np.stack(m_norm, 1).astype(np.float32))
+        rec.add("final_rms", self.final_scale(out).astype(np.float32))
+        return self.final(out)
+
+
+class NemoChonk(StreamModel):
+    """NemoChonk (llama.cpp's nemochonk graph):
+      - three streams; before each block a learned weighted sum of them is read and normed, and after it the streams
+        are mixed by a 3×3 matrix and the block's output is added to each with its own weight;
+      - recurrent layers: a gated delta memory updated three times per token (three key / value pairs, one decay),
+        read with the query after the last update, gated by silu(z) and normed per head;
+      - attention layers: no positions, one key/value head; a small "indexer" scores all earlier tokens and, once
+        there are more than top_k of them, only the top_k are attended to;
+      - experts work on a narrow latent copy of the vector as it was before the layer's first block, beside a shared
+        expert; the MLPs use a ReLU softly capped at 16 (16·tanh(x/16)), then squared."""
+    act, moe_norm, moe_gating = "relu2_16", True, "sigmoid"
+    UPDATES = 3
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        g = self.g
+        self.n_streams = int(g("hyper_connection.count") or 3)
+        self.conv_k = int(g("ssm.conv_kernel") or 4)
+        self.dk = int(g("ssm.state_size"))
+        self.nh = int(g("ssm.group_count"))
+        self.dv = int(g("ssm.inner_size")) // self.nh
+        self.idx_heads = int(g("attention.indexer.head_count"))
+        self.idx_dim = int(g("attention.indexer.key_length"))
+        self.top_k = int(g("attention.indexer.top_k"))
+        self.ln_eps = float(g("attention.layer_norm_epsilon") or 1e-6)
+        self.bias_on_logits = g("router_bias_space") == "logit"
+
+    def is_recr(self, L):
+        return self.n_kv_l[L] == 0
+
+    def uses_rope(self, L):
+        return False
+
+    def is_attention(self, L):
+        return not self.is_recr(L)
+
+    def kinds(self):
+        return ["gated delta memory" if self.is_recr(L) else "sparse attention" for L in range(self.n_layer)]
+
+    def n_heads(self, L):
+        return self.nh if self.is_recr(L) else self.n_head_l[L]
+
+    def head_dim(self, L):
+        return self.dv if self.is_recr(L) else self.vd
+
+    def out_proj(self, L):
+        return self.w(L, "attn_output.weight")
+
+    def head_layout(self, L):
+        if self.is_recr(L):
+            return {"kind": "gated delta", "out": f"blk.{L}.attn_output.weight", "out_cols": self.dv,
+                    "reads": [[f"blk.{L}.attn_q.weight", "rows", self.dk, 1, "query"]]}
+        H = self.n_head_l[L]
+        return {"kind": "attention", "out": f"blk.{L}.attn_output.weight", "out_cols": self.vd,
+                "reads": [[f"blk.{L}.attn_q.weight", "rows", self.hd, 1, "query"],
+                          [f"blk.{L}.attn_k.weight", "rows", self.hd, H, f"key (shared by {H})"],
+                          [f"blk.{L}.attn_v.weight", "rows", self.vd, H, f"value (shared by {H})"]]}
+
+    # ---- the three streams
+    def _read(self, L, X, weights, norm):
+        y = np.tensordot(self.w(L, weights + ".weight"), X, 1)
+        return _rms(y, self.w(L, norm + ".weight"), self.eps).astype(np.float32)
+
+    def _write(self, L, X, name, y):
+        mixed = np.tensordot(self.w(L, name + "_mix.weight"), X, 1)
+        return (mixed + self.w(L, name + "_write.weight")[:, None, None] * y[None]).astype(np.float32)
+
+    def read_head(self, X):
+        return np.tensordot(self.T["hc_head_read.weight"], X, 1).astype(np.float32)
+
+    def shared_input(self, L, h):
+        return self.shared_x
+
+    def stream_layer(self, L, X, pos, st, rec):
+        h = self._read(L, X, "hc_attn_read", "attn_norm")
+        routed = None
+        if self.w(L, "hc_moe_read.weight") is not None:           # read before this layer changes the streams
+            routed = self._read(L, X, "hc_moe_read", "ffn_pre_exp_norm")
+        a, hv = self.mixer(L, h, pos, st, rec)
+        X = self._write(L, X, "hc_attn", a)
+        act, m = np.zeros((len(pos), 1), np.float32), np.zeros_like(a)
+        if self.w(L, "ffn_norm.weight") is not None:
+            h = self._read(L, X, "hc_ffn_read", "ffn_norm")
+            if routed is not None:
+                self.shared_x = h
+                act, m = self.moe(L, routed, rec)
+            else:
+                act, m = self.dense_ffn(L, h)
+            X = self._write(L, X, "hc_ffn", m)
+        return X, act, hv, a, m
+
+    # ---- the two kinds of mixer
+    def mixer(self, L, h, pos, st, rec):
+        if self.is_recr(L):
+            return self._delta(L, h, st)
+        n, H = h.shape[0], self.n_head_l[L]
+        q = self.lin(h, L, "attn_q").reshape(n, H, self.hd)
+        k = self.lin(h, L, "attn_k").reshape(n, 1, self.hd)
+        v = self.lin(h, L, "attn_v").reshape(n, 1, self.vd)
+        self.dropped = self._indexer(L, h, st)
+        o = self.attend(L, q, k, v, pos, st, rec)
+        return self.lin(o.reshape(n, -1), L, "attn_output"), o
+
+    def extra_mask(self, L, qp, kp):
+        return self.dropped
+
+    def _indexer(self, L, h, st):
+        """Which earlier tokens each new token may NOT look at (None while there are top_k or fewer)."""
+        ln = lambda x, name: _layernorm(x, self.w(L, name + ".weight"), self.w(L, name + ".bias"), self.ln_eps)
+        k = ln(self.lin(h, L, "indexer.attn_k"), "indexer.k_norm")
+        S = st.L[L]
+        S["I"] = k if "I" not in S else np.concatenate([S["I"], k])
+        n, t = len(h), len(S["I"])
+        if t <= self.top_k:
+            return None
+        q = self.lin(ln(h, "indexer.q_norm"), L, "indexer.attn_q_b").reshape(n, self.idx_heads, self.idx_dim)
+        w = self.lin(h, L, "indexer.proj") * np.float32(1.0 / math.sqrt(self.idx_dim * self.idx_heads))
+        qk = np.maximum(q.reshape(n * self.idx_heads, self.idx_dim) @ S["I"].T, 0).reshape(n, self.idx_heads, t)
+        scores = np.einsum("nh,nht->nt", w, qk)
+        later = np.arange(t)[None, :] > np.arange(t - n, t)[:, None]
+        scores = np.where(later, -np.inf, scores)
+        best = np.argsort(-scores, axis=-1, kind="stable")[:, :self.top_k]
+        dropped = np.ones((n, t), bool)
+        np.put_along_axis(dropped, best, False, -1)
+        return dropped
+
+    def _delta(self, L, h, st):
+        n, K, r, nh, dk, dv = h.shape[0], self.conv_k, self.UPDATES, self.nh, self.dk, self.dv
+        channels = np.concatenate([self.lin(h, L, "attn_q"), self.lin(h, L, "attn_k"), self.lin(h, L, "attn_v")], 1)
+        S = st.L[L]
+        tail = S.get("conv", np.zeros((K - 1, channels.shape[1]), dtype=np.float32))
+        xin = np.concatenate([tail, channels])
+        S["conv"] = xin[-(K - 1):]
+        wc = self.w(L, "ssm_conv1d.weight")                                             # [C, K]
+        conv = _silu(sum(xin[j:j + n] * wc[:, j] for j in range(K)))
+        unit = lambda x: x / np.sqrt(np.sum(x * x, -1, keepdims=True) + 1e-6)
+        q = unit(conv[:, :nh * dk].reshape(n, nh, dk)) / math.sqrt(dk)
+        k = unit(conv[:, nh * dk:nh * dk * (1 + r)].reshape(n * r, nh, dk))
+        v = conv[:, nh * dk * (1 + r):].reshape(n * r, nh, dv)
+        beta = _sigmoid(self.lin(h, L, "ssm_beta")).reshape(n * r, nh)
+        rate = _softplus_ggml(self.lin(h, L, "ssm_alpha") + self.w(L, "ssm_dt.bias")) * self.w(L, "ssm_a.weight")
+        # one token is `r` steps of the memory: the decay comes with the first, the query with the last
+        decay, qs = np.ones((n * r, nh), np.float32), np.zeros((n * r, nh, dk), np.float32)
+        decay[::r], qs[r - 1::r] = np.exp(rate), q
+        M = S.get("S", np.zeros((nh, dk, dv), dtype=np.float32))
+        out, M = _gated_delta(qs, k, v, beta, decay, M)
+        S["S"] = M
+        out = out[r - 1::r].reshape(n, nh * dv) * _silu(self.lin(h, L, "attn_gate"))
+        o = _rms(out.reshape(n, nh, dv), None, self.eps) * self.w(L, "ssm_norm.weight").reshape(nh, dv)
+        o = o.astype(np.float32)
+        return self.lin(o.reshape(n, -1), L, "attn_output"), o
+
+
 class Qwen35(Model):
     """Qwen3.5 / Qwen3-Next: every 4th layer is gated full attention, the others are Gated DeltaNet
     (linear attention with a recurrent state). Dense MLP."""
@@ -2217,8 +2694,8 @@ class Qwen35(Model):
                               [f"blk.{L}.attn_v.weight", "rows", self.vd, r, "value (shared by %d heads)" % r]]}
         r = self.nv // self.nk
         return {"kind": "linear", "out": f"blk.{L}.ssm_out.weight", "out_cols": self.dv,
-                "reads": [[f"blk.{L}.attn_qkv.weight", "rows", self.dk, r, "query", 0],
-                          [f"blk.{L}.attn_qkv.weight", "rows", self.dk, r, "key", self.nk * self.dk],
+                "reads": [[f"blk.{L}.attn_qkv.weight", "rows", self.dk, r, "query", 0, self.nk],      # head h reads group h % nk
+                          [f"blk.{L}.attn_qkv.weight", "rows", self.dk, r, "key", self.nk * self.dk, self.nk],
                           [f"blk.{L}.attn_qkv.weight", "rows", self.dv, 1, "value", 2 * self.nk * self.dk],
                           [f"blk.{L}.attn_gate.weight", "rows", self.dv, 1, "output gate (z)"]]}
 
@@ -2235,13 +2712,21 @@ class Qwen35(Model):
     def mixer(self, L, h, pos, st, rec):
         return super().mixer(L, h, pos, st, rec) if self.full[L] else self._linear(L, h, st)
 
+    def _qkv_z(self, L, h):
+        return h @ self.w(L, "attn_qkv.weight").T, h @ self.w(L, "attn_gate.weight").T
+
+    def _beta_alpha(self, L, h):
+        return h @ self.w(L, "ssm_beta.weight").T, h @ self.w(L, "ssm_alpha.weight").T
+
+    def z_gate(self, z):
+        return _silu(z)
+
     def _linear(self, L, h, st):
         n, K = h.shape[0], self.conv_k
         nk, nv, dk, dv = self.nk, self.nv, self.dk, self.dv
-        qkv = h @ self.w(L, "attn_qkv.weight").T
-        z = (h @ self.w(L, "attn_gate.weight").T).reshape(n, nv, dv)
-        b = h @ self.w(L, "ssm_beta.weight").T
-        a = h @ self.w(L, "ssm_alpha.weight").T
+        qkv, z = self._qkv_z(L, h)
+        z = z.reshape(n, nv, dv)
+        b, a = self._beta_alpha(L, h)
         S = st.L[L]
         tail = S.get("conv", np.zeros((K - 1, qkv.shape[1]), dtype=np.float32))
         xin = np.concatenate([tail, qkv])
@@ -2256,14 +2741,621 @@ class Qwen35(Model):
         k = k / np.sqrt(np.sum(k * k, -1, keepdims=True) + self.eps)
         q = q / math.sqrt(dk)
         if nv != nk:
-            q, k = np.repeat(q, nv // nk, axis=1), np.repeat(k, nv // nk, axis=1)
+            q, k = np.tile(q, (1, nv // nk, 1)), np.tile(k, (1, nv // nk, 1))     # value head h uses head h % nk, as ggml does
         beta = _sigmoid(b)
         gdec = np.exp(np.logaddexp(0, a + self.w(L, "ssm_dt.bias")) * self.w(L, "ssm_a"))   # decay in (0, 1]
         M = S.get("S", np.zeros((nv, dk, dv), dtype=np.float32))
         out, M = _gated_delta(q, k, v, beta, gdec, M)
         S["S"] = M
-        o = _rms(out, self.w(L, "ssm_norm.weight"), self.eps) * _silu(z)
+        o = _rms(out, self.w(L, "ssm_norm.weight"), self.eps) * self.z_gate(z)
         return o.reshape(n, nv * dv) @ self.w(L, "ssm_out.weight").T, o
+
+
+class Qwen35Moe(Qwen35):
+    """Qwen3.5 / Qwen3.6 MoE (and models trained on it, such as Ornith 1.5): Gated DeltaNet and gated full attention
+    as in Qwen35, with a mixture of experts (softmax router, top-k weights renormalized) plus a shared expert behind a
+    sigmoid gate in place of the dense MLP. The draft-token layer at the end (nextn_predict_layers) is skipped."""
+    moe_norm = True
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        self.n_layer -= int(self.g("nextn_predict_layers") or 0)
+        self.full = self.full[:self.n_layer]
+
+
+class MuseGlimmer(Model):
+    """Muse Glimmer (llama.cpp's muse-glimmer graph): the embedding is RMS-normed; each layer is
+    h = norm(x), a = attention(h) · sigmoid(h @ W_gate) per value, x = x + post_norm(a), then a SwiGLU MLP with its own
+    norm before and after. q and k are RMS-normed per head. Only the sliding-window layers rotate q and k by position
+    (llama.cpp's rope_pattern = the window pattern); the others see position through nothing but the causal mask.
+    Scores are multiplied by logit_scale before being soft-capped with tanh."""
+    POST_EPS = 1e-8                                   # llama.cpp fixes this for the two norms after attention / MLP
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        self.logit_scale = 1.0 / float(self.g("logit_scale") or 1.0)     # multiplies (Granite divides)
+
+    def embed(self, ids):
+        return _rms(super().embed(ids), None, self.eps).astype(np.float32)
+
+    def uses_rope(self, L):
+        return self.swa_l[L]
+
+    def kinds(self):
+        return ["sliding attention" if self.swa_l[L] else "attention (no rope)" for L in range(self.n_layer)]
+
+    def mixer(self, L, h, pos, st, rec):
+        q, k, v, _ = self.qkv(L, h)
+        if self.uses_rope(L):
+            q, k = self.rope(q, pos, L), self.rope(k, pos, L)
+        o = self.attend(L, q.astype(np.float32), k.astype(np.float32), v, pos, st, rec)
+        n = h.shape[0]
+        o = o * _sigmoid(self.lin(h, L, "attn_gate")).reshape(o.shape)
+        return self.lin(o.reshape(n, -1).astype(np.float32), L, "attn_output"), o
+
+    def post_norm_names(self, L):
+        return f"blk.{L}.post_attention_norm.weight", f"blk.{L}.post_ffw_norm.weight"
+
+    def pre_ffn_norm(self, L):
+        return f"blk.{L}.ffn_norm.weight"
+
+    def _post(self, y, name):
+        div = np.sqrt(np.mean(y * y, axis=-1) + self.POST_EPS)
+        return (_rms(y, self.T[name], self.POST_EPS)).astype(np.float32), div
+
+
+class Qwen4Exp(StreamModel, Qwen35):
+    """Qwen3.8 / Qwen4 (llama.cpp's qwen4exp graph): Qwen35's two mixers (gated full attention every 4th layer, Gated
+    DeltaNet elsewhere, with a sigmoid output gate) inside hyper-connections, with three additions:
+      - hyper-connections: the hidden state is several streams; before each block they are normed, gated through a
+        low-rank network and averaged, and the block's output goes back into each with 2·sigmoid(inject);
+      - an n-gram memory at one layer: the last 2 and 3 tokens are hashed to rows of a very large table, mixed into
+        every stream through a gate and a dilated convolution;
+      - sparse attention: once there are more than top_k tokens, full-attention layers score earlier tokens in groups of
+        compress_ratio and read only the best groups (and the last, unfinished one).
+    The draft-token layer at the end (nextn_predict_layers) is skipped."""
+    moe_norm = True
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        g = self.g
+        self.n_layer -= int(g("nextn_predict_layers") or 0)
+        self.full = self.full[:self.n_layer]
+        self.n_streams = int(g("hyper_connection.count"))
+        self.ratio = g("attention.compress_ratios")
+        self.top_k = int(g("attention.indexer.top_k") or 0)
+        self.idx_heads = int(g("attention.indexer.head_count") or 0)
+        self.idx_dim = int(g("attention.indexer.key_length") or 0)
+        self.ple = ngram_settings(meta) if g("ple.layers") else None
+        self.dpl = int(g("embedding_length_per_layer_input") or 0)
+
+    def head_layout(self, L):
+        layout = Qwen35.head_layout(self, L)
+        if not self.full[L] and self.w(L, "attn_qkv_gate.weight") is not None:        # one fused matrix
+            for read in layout["reads"][:3]:
+                read[0] = f"blk.{L}.attn_qkv_gate.weight"
+            layout["reads"][3] = [f"blk.{L}.attn_qkv_gate.weight", "rows", self.dv, 1, "output gate (z)",
+                                  2 * self.nk * self.dk + self.nv * self.dv]
+        return layout
+
+    def embed(self, ids):
+        self.ids = [int(i) for i in ids]
+        return super().embed(ids)
+
+    # ---- hyper-connections
+    def _mix_streams(self, X, norm, down, up, inject, both):
+        """One vector out of the streams, and how strongly each will take the block's output."""
+        C, n, D = X.shape
+        xn = _rms(X, None, self.eps) * norm.reshape(C, 1, D)
+        flat = xn.transpose(1, 0, 2).reshape(n, C * D)
+        share = np.float32(1.0 / C)
+        if both is not None:                                              # [down; inject] stored as one matrix
+            y = flat @ both.T * share
+            low, weights = y[:, :-C], y[:, -C:]
+        else:
+            low = flat @ down.T * share
+            weights = None if inject is None else flat @ inject.T * share
+        gate = (_silu(low) @ up.T).reshape(n, C, D).transpose(1, 0, 2)
+        return ((xn * _sigmoid(gate)).sum(0) * share).astype(np.float32), weights
+
+    def _hc(self, L, X, name):
+        w = lambda part: self.w(L, f"{name}_{part}")
+        return self._mix_streams(X, w("norm.weight"), w("down.weight"), w("up.weight"), w("inject.weight"),
+                                 w("down_inject.weight"))
+
+    @staticmethod
+    def _add_to_streams(X, y, weights):
+        return (X + 2.0 * _sigmoid(weights).T[:, :, None] * y[None]).astype(np.float32)
+
+    def read_head(self, X):
+        T = self.T
+        return self._mix_streams(X, T["output_hc_norm.weight"], T["output_hc_down.weight"],
+                                 T["output_hc_up.weight"], None, None)[0]
+
+    def stream_layer(self, L, X, pos, st, rec):
+        if self.w(L, "ple_key.weight") is not None:
+            X = self._ngram(L, X, st)
+        h, weights = self._hc(L, X, "hc_attn")
+        a, hv = self.mixer(L, h, pos, st, rec)
+        X = self._add_to_streams(X, a, weights)
+        h, weights = self._hc(L, X, "hc_ffn")
+        act, m = self.ffn(L, h, rec)
+        return self._add_to_streams(X, m, weights), act, hv, a, m
+
+    # ---- the n-gram memory
+    def _ngram(self, L, X, st):
+        S, h = st.L[L], self.ple
+        C, n, D = X.shape
+        back = h["n"] - 1
+        words, rows = S.get("words", []), []
+        for token in self.ids:
+            rows += ple_rows(h, token, ([None] * back + words)[-back:])[0]
+            words = (words + [token])[-back:]
+        S["words"] = words
+        table = "per_layer_token_embd.weight"
+        rows = np.asarray(rows)
+        width = self.T.shapes[table][1] if isinstance(self.T, LazyWeights) else self.T[table].shape[1]
+        if width == 2 * self.dpl:                                          # two table rows per stored row
+            both = self.table_rows(table, rows >> 1)
+            vectors = np.where((rows & 1)[:, None], both[:, self.dpl:], both[:, :self.dpl])
+        else:
+            vectors = self.table_rows(table, rows)
+        emb = vectors.reshape(n, -1).astype(np.float32)
+        scale = self.T.get("per_layer_token_embd.scale")
+        if scale is not None:
+            emb = emb * scale.reshape(-1)[0]
+        norm = lambda y, name: _rms(y, None, self.eps) * self.w(L, name + ".weight").reshape(C, 1, D)
+        key = norm((emb @ self.w(L, "ple_key.weight").T).reshape(n, C, D).transpose(1, 0, 2), "ple_norm_key")
+        value = emb @ self.w(L, "ple_value.weight").T
+        s = np.sum(key * norm(X, "ple_norm_query"), -1) * np.float32(1.0 / math.sqrt(D))             # [C, n]
+        gate = _sigmoid(np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1e-6)))
+        gated = value[None] * gate[:, :, None]
+        flat = norm(gated, "ple_norm_conv").transpose(1, 0, 2).reshape(n, C * D)
+        w, step = self.w(L, "ple_conv1d.weight"), h["n"]                    # dilated causal convolution over tokens
+        keep = (w.shape[1] - 1) * step
+        tail = S.get("ngram", np.zeros((keep, C * D), dtype=np.float32))
+        xin = np.concatenate([tail, flat])
+        S["ngram"] = xin[len(xin) - keep:]
+        conv = _silu(sum(xin[j * step:j * step + n] * w[:, j] for j in range(w.shape[1])))
+        return (X + gated + conv.reshape(n, C, D).transpose(1, 0, 2)).astype(np.float32)
+
+    # ---- the two mixers
+    def mixer(self, L, h, pos, st, rec):
+        self.dropped = self._sparse(L, h, pos, st) if self.full[L] else None
+        return super().mixer(L, h, pos, st, rec)
+
+    def extra_mask(self, L, qp, kp):
+        return self.dropped
+
+    def _sparse(self, L, h, pos, st):
+        """Which earlier tokens each new token may NOT look at (None while every group of tokens fits)."""
+        ratio = _per(self.ratio, L, 0)
+        if not ratio:
+            return None
+        S = st.L[L]
+        new = self.lin(h, L, "indexer.k_proj")
+        S["I"] = new if "I" not in S else np.concatenate([S["I"], new])
+        n, total, best = len(h), len(S["I"]), self.top_k // ratio
+        groups = total // ratio
+        if groups <= best:
+            return None
+        pooled = S["I"][:groups * ratio].reshape(groups, ratio, -1).mean(1)
+        pooled = _rms(pooled, self.w(L, "indexer.k_norm.weight"), self.eps)
+        pooled = self.rope(pooled[:, None, :], np.arange(groups) * ratio, L)[:, 0]     # a group sits at its first token
+        q = self.lin(h, L, "indexer.q_proj").reshape(n, self.idx_heads, self.idx_dim)
+        q = self.rope(_rms(q, self.w(L, "indexer.q_norm.weight"), self.eps), pos, L)
+        qk = np.maximum(q.reshape(n * self.idx_heads, self.idx_dim) @ pooled.T, 0)
+        scores = qk.reshape(n, self.idx_heads, groups).sum(1) / math.sqrt(self.idx_dim)
+        dropped = np.zeros((n, total), bool)
+        for i, p in enumerate(pos):
+            seen = (int(p) + 1) // ratio                                  # complete groups up to this token
+            if seen > best:
+                for j in np.argsort(-scores[i, :seen], kind="stable")[best:]:
+                    dropped[i, j * ratio:(j + 1) * ratio] = True
+        return dropped
+
+    # ---- the linear layers
+    def _qkv_z(self, L, h):
+        if self.w(L, "attn_qkv_gate.weight") is None:
+            return super()._qkv_z(L, h)
+        y = self.lin(h, L, "attn_qkv_gate")
+        cut = y.shape[1] - self.inner
+        return y[:, :cut], y[:, cut:]
+
+    def _beta_alpha(self, L, h):
+        if self.w(L, "ssm_beta_alpha.weight") is None:
+            return super()._beta_alpha(L, h)
+        y = self.lin(h, L, "ssm_beta_alpha")
+        return y[:, :self.nv], y[:, self.nv:]
+
+    def z_gate(self, z):
+        return _sigmoid(z)
+
+
+MASK64 = (1 << 64) - 1
+
+
+def ngram_settings(meta):
+    arch = meta.get("general.architecture")
+    g = lambda k, d=None: meta.get(f"{arch}.ple.{k}", d)
+    if arch != "qwen4exp" or g("layer_multipliers") is None:
+        raise ValueError("The n-gram explorer follows Qwen 3.8 / Qwen 4 (qwen4exp) files: this file has no such table. "
+                         "Other architectures may hash differently, so nothing is shown rather than a guess.")
+    eos = int(g("eos_token_id"))
+    return {"n": int(g("ngram_size")), "per_gram": int(g("heads_per_ngram")), "eos": eos,
+            "image": int(g("image_token_id") or 0) or eos, "kernel": int(g("conv_kernel") or 1),
+            "multipliers": [int(x) for x in g("layer_multipliers")], "offsets": [int(x) for x in g("head_offsets")],
+            "sizes": [int(x) for x in g("head_vocab_sizes")], "layers": [int(x) for x in (g("layers") or [])]}
+
+
+def ple_rows(h, token, prev):
+    """The table rows of one token, as llama.cpp's qwen4exp_ple_rows computes them.
+    prev: the n − 1 tokens before it, oldest first (None where there is no token yet).
+    Returns the rows and, per word-group length (2-gram, 3-gram, …), the running hash and the tokens it mixed."""
+    n, per = h["n"], h["per_gram"]
+    mixed = (token * h["multipliers"][0]) & MASK64
+    cut, rows, groups, used = False, [], [], [token]
+    for s in range(1, n):
+        t = None if cut else prev[n - 1 - s]
+        cut = cut or t is None or t < 0 or t == h["eos"]                # an end token resets the window
+        t = h["eos"] if cut else t
+        mixed ^= (t * h["multipliers"][s]) & MASK64
+        base = (s - 1) * per
+        got = [mixed % h["sizes"][base + g] + h["offsets"][base + g] for g in range(per)]
+        rows += got
+        used = [t] + used
+        groups.append({"length": s + 1, "tokens": list(used), "cut": cut, "hash": f"{mixed:016x}", "rows": got})
+    return rows, groups
+
+
+def _clip_length(x, limit):
+    """Shorten vectors longer than `limit` to that length (ggml l2_norm, then × limit)."""
+    return x * (np.float32(limit) / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), np.float32(limit)))
+
+
+class Inkling2(Model):
+    """Inkling 2 (llama.cpp's inkling2 / inkling2_loop graph):
+      - the middle layers run several times (loop.count). From the second pass each of them also reads a "message" mixed
+        from the previous pass's outputs, and small control networks add it into the query, key, value and MLP inputs;
+      - block attention residuals: instead of one running sum, a layer's inputs are weighted mixes of the normed
+        outputs of earlier blocks (block_size layers each) and the current vector;
+      - attention: no rotary positions. A learned bias per head for the distance between two tokens, a learned "sink"
+        logit, lengths of query and key clipped, an output gate; most layers look back a sliding window, the others
+        see everything and grow sharper with position. Keys, values and both outputs pass short convolutions;
+      - every layer has experts: sigmoid routing, merged gate/up matrices, the SiTU activation.
+    One "layer" of the trace is one visit: layer numbers count the repeats."""
+    attribution_exact = False
+    moe_gating, moe_norm = "sigmoid", True
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        g = self.g
+        if g("loop.core_start") is not None:
+            raise ValueError("This Inkling 2 file uses the older loop layout, which the tracer doesn't read.")
+        physical = self.n_layer
+        start, end = int(g("loop.start") or 0), int(g("loop.end") or 0)
+        count = int(g("loop.count") or 1) if end > start else 1
+        core = list(range(start, end))
+        self.phys = list(range(start)) + core * count + list(range(end, physical)) if count > 1 else list(range(physical))
+        self.turn = [0] * len(self.phys)                     # which pass of the loop a visit belongs to
+        if count > 1:
+            self.turn[start:start + len(core) * count] = [p for p in range(count) for _ in core]
+        self.loop_start, self.n_layer = start, len(self.phys)
+        for name in ("n_head_l", "n_kv_l", "swa_l"):
+            setattr(self, name, [getattr(self, name)[p] for p in self.phys])
+        self.block_size = int(g("attn_res.block_size"))
+        self.qk_clip, self.rel_clip = float(g("attention.qk_clip")), float(g("attention.relative_clip"))
+        self.n_rel = int(g("attention.relative_length"))
+        self.rel_extent = int(g("attention.relative_extent"))
+        self.floor = float(g("attention.log_scale_floor"))
+        self.alpha = float(g("attention.log_scale_alpha") or 0)
+        self.conv_n = int(g("shortconv.l_cache"))
+        self.beta = float(g("activation.situ_beta"))
+        self.beta_linear = float(g("activation.situ_linear_beta"))
+        self.U = self.U[:int(g("vocab_size_unpadded") or len(self.U))]
+
+    def w(self, L, part):
+        return self.T.get(f"blk.{self.phys[L]}.{part}")
+
+    def uses_rope(self, L):
+        return False
+
+    def embed(self, ids):
+        return _rms(super().embed(ids), self.T["token_embd_norm.weight"], self.eps)
+
+    def head_layout(self, L):
+        layout = super().head_layout(L)
+        layout["out"] = f"blk.{self.phys[L]}.attn_output.weight"
+        for read in layout["reads"]:
+            read[0] = read[0].replace(f"blk.{L}.", f"blk.{self.phys[L]}.", 1)
+        return layout
+
+    def pre_ffn_norm(self, L):
+        return f"blk.{self.phys[L]}.ffn_norm.weight"
+
+    def moe_layout(self):
+        out = super().moe_layout()
+        for L in out:
+            out[L]["blk"] = self.phys[L]
+        return out
+
+    def expert_act(self, gate, up):
+        b, lb = np.float32(self.beta), np.float32(self.beta_linear)
+        return b * np.tanh(gate / b) * _sigmoid(gate) * (lb * np.tanh(up / lb) if lb > 0 else up)
+
+    # ---- block attention residuals
+    def _mix(self, blocks, x, query):
+        """One weighted mix of [earlier block outputs…, x] per query, every one of them normed first."""
+        states = np.stack(blocks + [_rms(x, None, 1e-6)])                      # [B, n, D]
+        scores = np.einsum("bnd,qd->nqb", states, np.atleast_2d(query)) * np.float32(1.0 / math.sqrt(self.D))
+        return np.einsum("nqb,bnd->qnd", _softmax_rows(scores), states).astype(np.float32)
+
+    def _control(self, L, x, message, name):
+        gate = np.concatenate([_rms(x, None, 1e-6), _rms(message, None, 1e-6)], -1)
+        gate = gate @ self.w(L, f"loop_{name}_ctrl_down.weight").T
+        gain = np.tanh(gate @ self.w(L, f"loop_{name}_ctrl_gain.weight").T)
+        forget = np.tanh(gate @ self.w(L, f"loop_{name}_ctrl_forget.weight").T)
+        return (x - forget * x + gain * message).astype(np.float32)
+
+    # ---- short convolution over the last few tokens (with taps that depend on the token in global layers)
+    def _conv(self, S, key, x, w, taps=None):
+        n, C = x.shape
+        K = self.conv_n
+        xin = np.concatenate([S.get(key, np.zeros((K - 1, C), np.float32)), x])
+        S[key] = xin[len(xin) - (K - 1):]
+        out = sum(xin[k:k + n] * w[:, k] for k in range(K))
+        if taps is not None:
+            heads = taps.shape[1] // K
+            taps = taps.reshape(n, heads, K)
+            for lag in range(K):
+                out = out + (xin[K - 1 - lag:K - 1 - lag + n].reshape(n, heads, -1) * taps[:, :, lag, None]).reshape(n, C)
+        return ((x + out) * np.float32(1.0 / math.sqrt((1 if taps is None else 2) * K + 1))).astype(np.float32)
+
+    # ---- attention
+    def _attention(self, L, inputs, pos, st, rec):
+        S, n = st.L[L], len(pos)
+        H, KV, hd, swa = self.n_head_l[L], self.n_kv_l[L], self.hd, self.swa_l[L]
+        iq, ik, iv = inputs
+        taps = lambda x, name: None if swa else self.lin(x, L, name)
+        k = self._conv(S, "conv_k", self.lin(ik, L, "attn_k"), self.w(L, "attn_k_conv.weight"),
+                       taps(ik, "attn_k_conv_proj"))
+        v = self._conv(S, "conv_v", self.lin(iv, L, "attn_v"), self.w(L, "attn_v_conv.weight"),
+                       taps(iv, "attn_v_conv_proj"))
+        q = self.lin(iq, L, "attn_q").reshape(n, H, hd) * self.w(L, "attn_q_clip.weight").reshape(H, hd)
+        q = _clip_length(q, self.qk_clip)
+        k = _clip_length(k.reshape(n, KV, hd), self.qk_clip)
+        v = _rms(v.reshape(n, KV, hd), None, self.eps)
+        r = self.lin(iq, L, "attn_rel").reshape(n, H, self.n_rel) * self.w(L, "attn_rel_clip.weight").reshape(H, self.n_rel)
+        r = _clip_length(r, self.rel_clip)
+        if not swa:                                                            # sharper the later the token
+            tau = 1.0 + self.alpha * np.log(np.maximum((pos + 1) / self.floor, 1.0))
+            q, r = q * tau.astype(np.float32)[:, None, None], r * tau.astype(np.float32)[:, None, None]
+        sinks = self.lin(iq, L, "attn_sink_proj").reshape(n, H)
+        S["K"] = k if "K" not in S else np.concatenate([S["K"], k])
+        S["V"] = v if "V" not in S else np.concatenate([S["V"], v])
+        S["P"] = np.asarray(pos) if "P" not in S else np.concatenate([S["P"], pos])
+        rep = H // KV
+        Kr, Vr = np.repeat(S["K"], rep, axis=1), np.repeat(S["V"], rep, axis=1)
+        s = np.matmul(q.transpose(1, 0, 2), Kr.transpose(1, 2, 0)) * np.float32(1.0 / math.sqrt(hd))       # [H, n, t]
+        table = self.w(L, "attn_rel_bias.weight")                               # [distance, n_rel]
+        table = np.concatenate([table, np.zeros((1, self.n_rel), np.float32)])  # beyond its reach: no bias
+        extent = len(table) - 1
+        dist = np.asarray(pos)[:, None] - S["P"][None, :]                       # [n, t]
+        look = np.where((dist >= 0) & (dist < extent), dist, extent)
+        bias = (r.reshape(n * H, self.n_rel) @ table.T).reshape(n, H, -1)
+        for i in range(n):
+            s[:, i] += bias[i][:, look[i]]
+        mask = dist < 0
+        if swa and self.swa:
+            mask |= dist >= self.swa
+        s = np.where(mask[None], -np.inf, s)
+        p = _softmax_rows(np.concatenate([s, sinks.T[:, :, None]], -1))[..., :-1]
+        if not getattr(rec, "null", False):
+            _record_attention(rec, L, p)
+        o = np.matmul(p, Vr.transpose(1, 0, 2)).transpose(1, 0, 2).astype(np.float32)                      # [n, H, hd]
+        gated = o.reshape(n, -1) * _sigmoid(self.lin(iq, L, "attn_gate"))
+        return self._conv(S, "conv_a", self.lin(gated, L, "attn_output"), self.w(L, "attn_post_conv.weight")), o
+
+    def layer(self, L, x, blocks, message, pos, st, rec):
+        """One visit of one layer. blocks grows when the layer starts a block."""
+        S, p = st.L[L], self.phys[L]
+        query = self.w(L, "attn_res_query.weight")
+        if query is None:
+            inputs = [x, x, x]
+        else:
+            mixed = self._mix(blocks, x, query)
+            inputs = [mixed[0]] * 3 if self.swa_l[L] else [mixed[0], mixed[1], mixed[2]]
+        if message is not None:
+            inputs = [self._control(L, inputs[j], message[j], name) for j, name in enumerate("qkv")]
+        if not self.swa_l[L]:
+            inputs = [_rms(y, self.w(L, f"attn_{n}_inp_norm.weight"), self.eps) for y, n in zip(inputs, "qkv")]
+        elif message is not None:
+            inputs = [_rms(y, self.w(L, "attn_norm.weight"), self.eps) for y in inputs]
+        else:
+            inputs = [_rms(inputs[0], self.w(L, "attn_norm.weight"), self.eps)] * 3
+        a, hv = self._attention(L, inputs, pos, st, rec)
+        if p % self.block_size == 0:                        # a block starts: keep its input, drop the running sum
+            blocks.append(_rms(x, None, 1e-6))
+            y = a
+        else:
+            y = x + a
+        h = self._mix(blocks, y, self.w(L, "ffn_res_query.weight"))[0]
+        if message is not None:
+            h = self._control(L, h, message[3], "ffn")
+        h = _rms(h, self.w(L, "ffn_norm.weight"), self.eps)
+        act, m = self.ffn(L, h, rec)
+        m = self._conv(S, "conv_f", m, self.w(L, "ffn_post_conv.weight"))
+        return (y + m).astype(np.float32), act, hv, a, m
+
+    def forward(self, ids, st, rec):
+        x = self.embed(ids)
+        n = len(ids)
+        pos = np.arange(st.pos, st.pos + n)
+        read = lambda blocks, x: self._mix(blocks, x, self.T["output_res_query.weight"])[0]
+        blocks = []
+        resid = [read(blocks, x).astype(np.float16)]
+        acts, heads, a_vec, m_vec, a_norm, m_norm = [], [], [], [], [], []
+        start_x = start_blocks = bank = bank_out = None
+        for L in range(self.n_layer):
+            turn = self.turn[L]
+            if self.phys[L] == self.loop_start and self.turn[-1] == 0 and max(self.turn) > 0:
+                if turn == 0:                                             # remember where the loop begins
+                    start_x, start_blocks = x, list(blocks)
+                else:                                                     # go back, keeping this pass's outputs
+                    bank, bank_out = blocks[len(start_blocks) + 1:], x
+                    x, blocks = start_x, list(start_blocks)
+            message = self._mix(bank, bank_out, self.w(L, "loop_msg_query.weight")) if turn else None
+            x, act, hv, a, m = self.layer(L, x, blocks, message, pos, st, rec)
+            resid.append(read(blocks, x).astype(np.float16))
+            acts.append(act.astype(np.float16))
+            heads.append(hv.reshape(n, -1).astype(np.float16))
+            a_vec.append(a.astype(np.float16))
+            m_vec.append(m.astype(np.float16))
+            a_norm.append(np.linalg.norm(a, axis=-1))
+            m_norm.append(np.linalg.norm(m, axis=-1))
+            check_stop()
+        out = read(blocks, x)
+        st.pos += n
+        one = np.ones((n, self.n_layer), np.float32)
+        aw, hw = max(a.shape[1] for a in acts), max(h.shape[1] for h in heads)
+        rec.add("resid", np.stack(resid, 1))
+        rec.add("act", np.stack([np.pad(a, ((0, 0), (0, aw - a.shape[1]))) for a in acts], 1))
+        rec.add("heads", np.stack([np.pad(h, ((0, 0), (0, hw - h.shape[1]))) for h in heads], 1))
+        rec.add("a_vec", np.stack(a_vec, 1))
+        rec.add("m_vec", np.stack(m_vec, 1))
+        rec.add("a_div", one)
+        rec.add("m_div", one)
+        rec.add("attn_norm", np.stack(a_norm, 1).astype(np.float32))
+        rec.add("mlp_norm", np.stack(m_norm, 1).astype(np.float32))
+        rec.add("final_rms", self.final_scale(out).astype(np.float32))
+        return self.final(out)
+
+
+class GlmDsa(DeepSeek2):
+    """GLM-5 / 5.1 / 5.2 (glm-dsa) and GLM-5.4 (glm-loop): DeepSeek2's latent attention and MoE with sparse
+    attention: an indexer scores the earlier tokens and each token attends to the top_k best; some layers reuse the
+    choice of the layer before. GLM-5.4 also runs a block of middle layers twice: the second time a layer attends to
+    the keys it made the first time (the same top_k) plus its own new ones within a sliding window. Each cycle's
+    change is scaled by a learned gate (0 … 1) read from the cycle's input. The draft-token layer is skipped."""
+    moe_gating = "sigmoid"
+
+    def __init__(self, T, meta, arch):
+        super().__init__(T, meta, arch)
+        g = self.g
+        physical = self.n_layer - int(g("nextn_predict_layers") or 0)
+        start, end = (int(g("loop.start") or 0), int(g("loop.end") or 0)) if arch == "glm-loop" else (0, 0)
+        if arch == "glm-loop" and (int(g("loop.count") or 0) != 2 or not 0 <= start < end < physical):
+            raise ValueError("This GLM loop layout isn't one the tracer knows (it needs two cycles).")
+        self.start, self.end, self.width = start, end, end - start
+        self.phys = list(range(end)) + list(range(start, end)) + list(range(end, physical)) if self.width else \
+            list(range(physical))
+        self.n_layer = len(self.phys)
+        for name in ("n_head_l", "n_kv_l", "swa_l"):
+            setattr(self, name, [getattr(self, name)[p] for p in self.phys])
+        if self.width:
+            self.attribution_exact = False
+        self.idx_heads = int(g("attention.indexer.head_count"))
+        self.idx_dim = int(g("attention.indexer.key_length"))
+        self.top_k = int(g("attention.indexer.top_k"))
+        types = g("attention.indexer.types")
+        if types is None:                                              # llama.cpp's defaults for these files
+            long = int(g("context_length") or 0) >= 1048576
+            types = [int(L < 2 or (L - 2) % 4 == 0) if long else 1 for L in range(physical)]
+        self.own_indexer = [bool(types[p]) for p in self.phys]
+
+    def w(self, L, part):
+        return self.T.get(f"blk.{self.phys[L]}.{part}")
+
+    def again(self, L):
+        """Is this visit a layer's second run of the loop?"""
+        return self.end <= L < self.end + self.width
+
+    def head_layout(self, L):
+        layout = super().head_layout(L)
+        here, there = f"blk.{L}.", f"blk.{self.phys[L]}."
+        layout["out"] = layout["out"].replace(here, there, 1)
+        for read in layout["reads"]:
+            read[0] = read[0].replace(here, there, 1)
+        return layout
+
+    def pre_ffn_norm(self, L):
+        return f"blk.{self.phys[L]}.ffn_norm.weight"
+
+    def moe_layout(self):
+        out = super().moe_layout()
+        for L in out:
+            out[L]["blk"] = self.phys[L]
+        return out
+
+    # ---- which earlier tokens a layer may read
+    def _index(self, L, h, pos, st):
+        """[n, tokens] True where the indexer did not pick that token (None while everything fits in top_k)."""
+        n, H, D = len(pos), self.idx_heads, self.idx_dim
+        q = _rms(self.lin(h, L, "attn_q_a"), self.w(L, "attn_q_a_norm.weight"), self.eps)
+        q = self.lin(q, L, "indexer.attn_q_b").reshape(n, H, D)
+        k = _layernorm(self.lin(h, L, "indexer.attn_k"), self.w(L, "indexer.k_norm.weight"),
+                       self.w(L, "indexer.k_norm.bias"), 1e-12)
+        at = np.asarray(pos, np.float64) * self.rope_pos_scale       # rotated in adjacent pairs, like the rest
+        q, k = _rope_norm(q, at, self.n_rot, self.base), _rope_norm(k[:, None, :], at, self.n_rot, self.base)[:, 0]
+        S = st.L[L]
+        S["I"] = k if "I" not in S else np.concatenate([S["I"], k])
+        t = len(S["I"])
+        if t <= self.top_k:
+            return None
+        weight = self.lin(h, L, "indexer.proj") * np.float32(1.0 / math.sqrt(D * H))             # [n, H]
+        qk = np.maximum(q.reshape(n * H, D) @ S["I"].T, 0).reshape(n, H, t)
+        score = np.einsum("nht,nh->nt", qk, weight)
+        score = np.where(np.arange(t)[None] > np.asarray(pos)[:, None], -np.inf, score)
+        dropped = np.ones((n, t), bool)
+        np.put_along_axis(dropped, np.argsort(-score, -1, kind="stable")[:, :self.top_k], False, -1)
+        return dropped
+
+    def mixer(self, L, h, pos, st, rec):
+        if not self.again(L):
+            if self.own_indexer[L]:
+                self.pick = self._index(L, h, pos, st)
+            self.picks[L] = self.pick                                  # layers without an indexer reuse the last one
+        return super().mixer(L, h, pos, st, rec)
+
+    def extra_mask(self, L, qp, kp):
+        return self.picks.get(L)
+
+    def attend(self, L, q, k, v, pos, st, rec):
+        if not self.again(L):
+            return super().attend(L, q, k, v, pos, st, rec)
+        S, first = st.L[L], st.L[L - self.width]
+        S["K"] = k if "K" not in S else np.concatenate([S["K"], k])
+        S["V"] = v if "V" not in S else np.concatenate([S["V"], v])
+        K, V = np.concatenate([first["K"], S["K"]]), np.concatenate([first["V"], S["V"]])
+        kp, qp = first["P"][None, :], np.asarray(pos)[:, None]
+        causal = kp > qp
+        picked = self.picks.get(L - self.width)
+        window = causal | ((qp - kp) >= self.swa)
+        mask = np.concatenate([causal if picked is None else causal | picked, window], 1)
+        s = np.matmul(q.transpose(1, 0, 2), K.transpose(1, 2, 0)) * np.float32(self.attn_scale)
+        p = _softmax_rows(np.where(mask[None], -np.inf, s))
+        if not getattr(rec, "null", False):
+            t = len(first["K"])
+            _record_attention(rec, L, p[..., :t] + p[..., t:])          # both sets of keys belong to the same tokens
+        return np.matmul(p, V.transpose(1, 0, 2)).transpose(1, 0, 2).astype(np.float32)
+
+    # ---- the layers, with the loop's gates
+    def block(self, L, x, pos, st, rec):
+        if L == 0:
+            self.picks, self.pick = {}, None
+        if self.width and L in (self.start, self.end):
+            cycle = int(L == self.end)
+            normed = _rms(x, None, float(np.finfo(np.float32).eps))
+            beta = normed @ self.T[f"loop_gate_{cycle}.weight"].reshape(-1) + self.T[f"loop_gate_{cycle}.bias"].reshape(-1)
+            self.cycle_input, self.beta = x, _sigmoid(beta)[:, None].astype(np.float32)
+        a, hv = self.mixer(L, self.norm(x, self.w(L, "attn_norm.weight")), pos, st, rec)
+        y = x + a
+        act, m = self.ffn(L, self.norm(y, self.w(L, "ffn_norm.weight")), rec)
+        y = y + m
+        if self.width and L + 1 in (self.end, self.end + self.width):
+            y = self.cycle_input + (y - self.cycle_input) * self.beta
+        one = np.ones(len(x), np.float32)
+        return y.astype(np.float32), act, hv, a, m, one, one
 
 
 # architecture name in the GGUF -> class. Aliases are families llama.cpp builds with the same graph.
@@ -2274,27 +3366,61 @@ ARCHS = {
     "deepseek2": DeepSeek2, "gpt-oss": GptOss, "glm4": Glm4, "glm4moe": Glm4,
     "lfm2": Lfm, "lfm3": Lfm,
     "mamba": SSM, "mamba2": SSM, "jamba": Jamba, "granitehybrid": GraniteHybrid, "nemotron_h": NemotronH,
+    "nemotron_h_moe": NemotronHMoe,
     "falcon-h1": FalconH1, "mistral3": Mistral3, "rwkv6": Rwkv6, "rwkv7": Rwkv7,
     "llama4": Llama4,
     "gemma": Gemma, "gemma2": Gemma2, "gemma3": Gemma3, "gemma3n": Gemma3n,
     "command-r": CommandR, "starcoder2": StarCoder2, "olmo2": Olmo2,
     "qwen35": Qwen35, "qwen3next": Qwen35,
+    "qwen4exp": Qwen4Exp, "glm-dsa": GlmDsa, "glm-loop": GlmDsa, "nemochonk": NemoChonk, "inkling2": Inkling2, "inkling2_loop": Inkling2, "gemma4": Gemma4, "qwen35moe": Qwen35Moe, "muse-glimmer": MuseGlimmer, "mistral4": DeepSeek2,     # llama.cpp builds it the same way
 }
 
 
+def _check_weight_scales(T):
+    """Some files (NVFP4, some QAT models) store a multiplier for a weight in a separate "<name>.scale" tensor.
+    LazyWeights and the loaders multiply it in; a scale of a kind they don't know is refused instead of ignored.
+    (Gemma 4's router scale works per input number, so its engine applies that one itself.)"""
+    for name in list(T.keys()):
+        base, _, kind = name.rpartition(".")
+        if kind not in ("scale", "input_scale") or f"{base}.weight" not in T or base.endswith("ffn_gate_inp") \
+                or base == "per_layer_token_embd":
+            continue
+        if name not in _scale_names(T, f"{base}.weight"):
+            raise ValueError(f"This file multiplies some weights by separate scale tensors (e.g. {name}) in a way "
+                             "the Python tracer doesn't know, so its numbers would be wrong. Use the llama.cpp chat.")
+
+
+def _scaled_weights(T):
+    """Names of the weights that are multiplied by a scale tensor (editing those directly would be off by it)."""
+    return {n for n in list(T.keys()) if _scale_names(T, n)}
+
+
+def _apply_scales(T):
+    """Multiply the scales into weights held in memory (LazyWeights does this itself as it unpacks)."""
+    if not isinstance(T, LazyWeights):
+        for name in _scaled_weights(T):
+            for n in _scale_names(T, name):
+                T[name] = _apply_scale(T[name], T[n]).astype(np.float32, copy=False)
+    return T
+
+
 def build(T, meta):
+    _check_weight_scales(T)
+    scaled = _scaled_weights(T)
+    T = _apply_scales(T)
     arch = meta.get("general.architecture")
     if arch not in ARCHS:
         raise ValueError(f"Chat tracing doesn't support the '{arch}' architecture yet "
                          f"(supported: {', '.join(sorted(ARCHS))}).")
-    return ARCHS[arch](T, meta, arch)
+    model = ARCHS[arch](T, meta, arch)
+    model.scaled = scaled
+    return model
 
 
 def load_file(path, log=lambda m: None, lowmem_budget=None):
     """Model + tokenizer straight from a .gguf file (no workspace): used by the tests.
     lowmem_budget (bytes): use the low-memory mode with this cache size instead of loading everything."""
-    from gguf import GGUFReader
-    reader = GGUFReader(str(path))
+    reader = core.open_gguf(Path(path))[0]          # split files, large vocabularies and the newer weight formats
     meta = {k: core.json_safe(v) for k, v in core.read_metadata(reader).items()}
     if lowmem_budget is not None:
         ot = {t.name: t for t in reader.tensors}
@@ -2302,6 +3428,7 @@ def load_file(path, log=lambda m: None, lowmem_budget=None):
         T._reader = reader
     else:
         T = {t.name: np.ascontiguousarray(core.full_tensor(t), dtype=np.float32) for t in reader.tensors}
+        T = {n: a.reshape(_unpadded(a.shape)) for n, a in T.items()}
     return build(T, meta), make_tokenizer(meta), meta
 
 
@@ -2585,10 +3712,11 @@ def neuron_ref(info, A, pos, L, j):
     if j < k * ffe:
         s, jl = divmod(j, ffe)
         e = int(A[f"moe{L}_ids"][pos][s])
+        up, gate = ([f"blk.{L}.ffn_gate_up_exps.weight", "row", e * 2 * ffe + ffe + jl],
+                    [f"blk.{L}.ffn_gate_up_exps.weight", "row", e * 2 * ffe + jl]) if m.get("fused") else (
+                    [f"blk.{L}.ffn_up_exps.weight", "row", e * ffe + jl], [f"blk.{L}.ffn_gate_exps.weight", "row", e * ffe + jl])
         return {"expert": e, "local": jl, "slot": s, "weight": float(A[f"moe{L}_w"][pos][s]), "label": f"expert {e} · #{jl}",
-                "links": {"down": [f"blk.{L}.ffn_down_exps.weight", "col", jl, e * D, D],
-                          "up": [f"blk.{L}.ffn_up_exps.weight", "row", e * ffe + jl],
-                          "gate": [f"blk.{L}.ffn_gate_exps.weight", "row", e * ffe + jl]}}
+                "links": {"down": [f"blk.{L}.ffn_down_exps.weight", "col", jl, e * D, D], "up": up, "gate": gate}}
     jl = j - k * ffe
     return {"expert": -1, "local": jl, "label": f"shared · #{jl}",
             "links": {"down": [f"blk.{L}.ffn_down_shexp.weight", "col", jl], "up": [f"blk.{L}.ffn_up_shexp.weight", "row", jl],
@@ -2741,9 +3869,11 @@ def attribute(model, A, pos, target):
             ids, wts, sg = A[f"moe{L}_ids"][pos], A[f"moe{L}_w"][pos], float(A[f"moe{L}_sg"][pos])
             Dn = model.w(L, "ffn_down_exps.weight")
             ffe = Dn.shape[2]
+            up = model.w(L, "ffn_latent_up.weight")          # latent experts: their output passes through this
+            de = dm if up is None else dm @ up
             for s, e in enumerate(ids):
                 wf = 1.0 if model.moe_weight_before else wts[s]          # Llama 4: the weight is already inside act
-                nd[L, s * ffe:(s + 1) * ffe] = act[L, s * ffe:(s + 1) * ffe] * wf * (dm @ Dn[e])
+                nd[L, s * ffe:(s + 1) * ffe] = act[L, s * ffe:(s + 1) * ffe] * wf * (de @ Dn[e])
             ds = model.w(L, "ffn_down_shexp.weight")
             if ds is not None:
                 o = len(ids) * ffe

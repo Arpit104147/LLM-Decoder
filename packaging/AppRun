@@ -1,0 +1,12 @@
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+export LLMDECODER_HOST_LD="$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset PYTHONHOME PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1
+DATA="${LLMDECODER_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/llm-decoder}"
+mkdir -p "$DATA"
+PY="$(ls "$HERE"/usr/bin/python3.*)"
+# started from the desktop there is no terminal: keep what it prints in app.log
+if [ -t 1 ]; then exec "$PY" -s "$HERE/usr/app/launcher.py" "$@"; fi
+exec "$PY" -s "$HERE/usr/app/launcher.py" "$@" >>"$DATA/app.log" 2>&1

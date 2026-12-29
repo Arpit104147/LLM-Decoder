@@ -26,10 +26,9 @@ import sys
 from pathlib import Path
 
 import xlsxwriter
-from gguf import GGUFReader
 
 # shared reading logic lives in gguf_core (also used by the app)
-from gguf_core import json_safe, load_rows, read_metadata, tensor_dims
+from gguf_core import json_safe, open_gguf, read_metadata, tensor_dims, tensor_tile, workspace_name_for
 
 XL_MAX_ROWS = 1_048_576
 XL_MAX_COLS = 16_384
@@ -87,21 +86,19 @@ def main():
         sys.exit(f"File not found: {src}")
     out = Path(args.out) if args.out else Path(__file__).resolve().parent / "output"
     out.mkdir(parents=True, exist_ok=True)
-    stem = src.stem
+    stem = workspace_name_for(src)
     max_rows = XL_MAX_ROWS - 1 if args.full else min(args.max_rows, XL_MAX_ROWS - 1)
     max_cols = XL_MAX_COLS if args.full else min(args.max_cols, XL_MAX_COLS)
 
     print(f"Reading {src} ...")
     try:
-        reader = GGUFReader(str(src), "r")
+        reader, parts = open_gguf(src)
     except Exception as e:
         sys.exit(f"Not a readable GGUF file ({e})")
     meta = read_metadata(reader)
 
-    split_count = meta.get("split.count")
-    if isinstance(split_count, int) and split_count > 1:
-        print(f"WARNING: this is part {meta.get('split.no', 0) + 1} of a {split_count}-file split model. "
-              f"Only the tensors stored in this file are exported; run the script on each part.")
+    if len(parts) > 1:
+        print(f"Reading all {len(parts)} parts of the split model.")
 
     # ---- metadata JSON
     tensor_info = []
@@ -119,6 +116,7 @@ def main():
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(json_safe({
             "file": src.name,
+            "parts": [p.name for p in parts],
             "n_tensors": len(tensor_info),
             "n_parameters": sum(x["n_elements"] for x in tensor_info),
             "metadata": meta,
@@ -154,8 +152,9 @@ def main():
     for n, (t, (rows, cols, take_r, take_c, vertical)) in enumerate(zip(tensors, plans), 1):
         shape = str([int(x) for x in t.shape])
         sheet = safe_sheet_name(t.name, used)
+        step = max(1, 2_000_000 // max(take_c, 1))
         try:
-            win = load_rows(t, take_r)[:, :take_c]
+            win = tensor_tile(t, 0, min(step, take_r), 0, take_c)
         except Exception as e:
             index_rows.append([t.name, shape, t.tensor_type.name, int(t.n_elements), "", "", f"SKIPPED: {e}"])
             print(f"[{n}/{len(tensors)}] {t.name}: skipped ({e})")
@@ -167,10 +166,13 @@ def main():
             exported = f"{take_c} x 1 (column)"
             cropped = take_c < cols
         else:
-            for r in range(win.shape[0]):
-                ws.write_row(r, 0, win[r].tolist())
-            exported = f"{win.shape[0]} x {win.shape[1]}"
-            cropped = win.shape[0] < rows or win.shape[1] < cols
+            for start in range(0, take_r, step):
+                if start:
+                    win = tensor_tile(t, start, min(step, take_r - start), 0, take_c)
+                for r, row in enumerate(win):
+                    ws.write_row(start + r, 0, row.tolist())
+            exported = f"{take_r} x {take_c}"
+            cropped = take_r < rows or take_c < cols
         status = (f"cropped from {rows} x {cols}" if not vertical else f"cropped from {cols}") if cropped else "complete"
         index_rows.append([t.name, shape, t.tensor_type.name, int(t.n_elements), sheet, exported, status])
         print(f"[{n}/{len(tensors)}] {t.name} -> '{sheet}' ({exported}{', cropped' if cropped else ''})")

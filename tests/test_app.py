@@ -71,6 +71,33 @@ check(r.status_code == 200 and c.get("/api/workspaces").status_code == 200, "the
 check(c.post(U("/traces/delete"), json={"ids": []}, headers={"Origin": "http://localhost:9999"}).status_code == 403,
       "a page on another local port is refused")
 
+# chat through llama.cpp (no trace), for models the tracer can't run
+import native_core as nc
+check(c.get(U("/chat/status")).get_json()["llama"]["available"], "the chat status says whether llama.cpp is there")
+
+
+def llama_chat(weights):
+    return wait(c.post(U("/chat"), json={"engine": "llama", "weights": weights, "max_tokens": 4,
+                                         "messages": [{"role": "user", "content": "hello"}]}))
+
+
+s = llama_chat("original")
+check(s["status"] == "done" and s["result"]["engine"] == "llama" and s["result"]["timing"]["n_gen"] == 4,
+      f"llama.cpp chat replies without a trace {s.get('error') or ''}")
+s = llama_chat("edited")
+copy = d / "cache" / "test_model.gguf"
+check(s["status"] == "done" and nc._has_edits(ws) and copy.exists(),
+      "with an edited chat template it runs a copy of the workspace's model")
+meta["tokenizer.chat_template"] = core.original_metadata(core.open_source(d)[1])["tokenizer.chat_template"] \
+    if "tokenizer.chat_template" in core.original_metadata(core.open_source(d)[1]) else None
+plain = {k: v for k, v in meta.items() if v is not None}
+(d / "metadata.json").write_text(json.dumps(plain), encoding="utf-8")
+check(not nc._has_edits(ws) and nc._model_path(ws, None, "edited", q) == src.resolve(),
+      "without edits it runs the original file instead of writing a copy")
+(d / "metadata.json").write_text(json.dumps({**plain, "tokenizer.chat_template":
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"}),
+    encoding="utf-8")
+
 name = next(e["name"] for e in core.load_manifest(d) if e["name"].endswith("ffn_down.weight"))
 A.BUSY.acquire()
 A.RUNNING.update(job="x", title="exporting a GGUF", started=time.time(), stoppable=False)

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -21,10 +22,13 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 import gguf_core as core
 import inspect_core as ic
 import trace_core as tc
+import native_core as nc
 import fix_core as fc
 import effects_core as ec
 import test_core as tst
 import validate_core as vc
+import codegen as cg
+import study_core as sc
 
 PORT = 8765
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -169,6 +173,20 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
+@app.get("/api/app")
+def app_info():
+    """What is answering here; the packaged app (no terminal to stop it from) shows a Quit button."""
+    return jsonify({"name": "llm-decoder", "packaged": bool(os.environ.get("LLMDECODER_APP"))})
+
+
+@app.post("/api/quit")
+def quit_app():
+    if not os.environ.get("LLMDECODER_APP"):
+        return err("Stop the server with Ctrl+C in its terminal")
+    threading.Timer(0.3, os.kill, [os.getpid(), signal.SIGINT]).start()      # after this reply has gone out
+    return jsonify({"ok": True})
+
+
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -223,11 +241,105 @@ def crashed(e):
     return err(str(e) if isinstance(e, (ValueError, RuntimeError, FileNotFoundError)) else f"{type(e).__name__}: {e}", 400)
 
 
+# ------------------------------------------------------------------ study: read a model file, no extraction
+
+def study_dir(path):
+    """Where generated code and its score are kept for one model file."""
+    d = core.WORKSPACES.parent / "studies" / core.workspace_name_for(sc.resolve(path))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@app.get("/api/study/models")
+def study_models():
+    return jsonify(sc.local_models())
+
+
+@app.post("/api/study/open")
+def study_open():
+    path = body().get("path")
+    o = sc.overview(path)
+    o["code"] = cg.supported(path)
+    saved = study_dir(path) / "score.json"
+    if saved.is_file():
+        r = json.loads(saved.read_text(encoding="utf-8"))
+        if r.get("path") == o["path"]:
+            o["score"] = r
+    return jsonify({"overview": o, "pipeline": sc.pipeline(path)})
+
+
+@app.post("/api/study/tokenize")
+def study_tokenize():
+    b = body()
+    return jsonify(sc.tokenize(b.get("path"), b.get("text", "")))
+
+
+@app.post("/api/study/tensor")
+def study_tensor():
+    b = body()
+    return jsonify(sc.peek(b.get("path"), b.get("name"), b.get("row") or 0))
+
+
+@app.post("/api/study/ngram")
+def study_ngram():
+    b = body()
+    return jsonify(sc.ngram(b.get("path"), b.get("text", "")))
+
+
+@app.post("/api/study/film")
+def study_film():
+    b = body()
+    ok = sc.engine_support(sc.open_model(b.get("path")))
+    if not ok["supported"]:
+        return err(ok["reason"])
+    tc.unload()
+    return job_response(start_job(sc.film_values, b.get("path"), b.get("text", ""), title="running the model for the film",
+                                  stoppable=True))
+
+
+def write_code(path):
+    code = cg.generate(path)
+    f = study_dir(path) / "model.py"
+    f.write_text(code, encoding="utf-8")
+    return code, f
+
+
+@app.post("/api/study/code")
+def study_code():
+    code, f = write_code(body().get("path"))
+    return jsonify({"code": code, "file": str(f), "lines": len(code.splitlines())})
+
+
+def score_code(path, log=print, cancel=None):
+    code, f = write_code(path)
+    r = cg.score(path, code, log=log, cancel=cancel)
+    r.update(path=sc.open_model(path)["path"], scored_at=time.strftime("%Y-%m-%d %H:%M"))
+    (f.parent / "score.json").write_text(json.dumps(r), encoding="utf-8")
+    return r
+
+
+@app.post("/api/study/code/score")
+def study_code_score():
+    path = body().get("path")
+    ok = cg.supported(path)
+    if not ok["supported"]:
+        return err(ok["reason"])
+    tc.unload()                                            # llama.cpp and the program need the memory
+    return job_response(start_job(score_code, path, title="scoring the generated code against llama.cpp",
+                                  stoppable=True))
+
+
 # ------------------------------------------------------------------ model loading
 
 @app.post("/api/browse")
 def browse():
-    """Native file picker (the app only runs on this computer)."""
+    """Native file picker (the app only runs on this computer): the desktop's own chooser on Linux, else Tk."""
+    zenity = shutil.which("zenity") if sys.platform.startswith("linux") else None
+    if zenity:
+        r = subprocess.run([zenity, "--file-selection", "--title=Choose a GGUF model",
+                            "--file-filter=GGUF models | *.gguf", "--file-filter=All files | *"],
+                           capture_output=True, text=True)
+        return jsonify({"path": r.stdout.strip() if r.returncode == 0 else ""})
     import tkinter as tk
     from tkinter import filedialog
     root = tk.Tk()
@@ -437,7 +549,7 @@ def _n_edits(d, ot, e):
         cur = core.read_csv(d / e["csv"])
         base = core.entry_window(d, ot, e)
         if cur.shape == base.shape:
-            n = int((~np.isclose(cur, base, rtol=core.CHANGE_RTOL, atol=core.CHANGE_ATOL, equal_nan=True)).sum())
+            n = int(core.changed_mask(cur, base, e["type"]).sum())
     except Exception:
         pass
     return n + len(core.load_sparse(d, e))
@@ -713,7 +825,7 @@ def inspect_lens_clear(ws):
 @app.get("/api/ws/<ws>/chat/status")
 def chat_status(ws):
     ws_dir(ws)
-    return jsonify(tc.status(ws))
+    return jsonify({**tc.status(ws), "llama": nc.status()})
 
 
 @app.post("/api/ws/<ws>/chat/load")
@@ -743,6 +855,11 @@ def chat(ws):
         return err("Settings must be numbers")
     msgs = [{"role": m.get("role"), "content": str(m.get("content", ""))} for m in b.get("messages", [])
             if m.get("role") in ("system", "user", "assistant")]
+    if b.get("engine") == "llama":                     # llama.cpp runs the file itself: any model it knows, no trace
+        def chat(log, emit, cancel):
+            tc.unload()                                # don't hold a second copy of the model in memory
+            return nc.chat(ws, msgs, emit=emit, cancel=cancel, log=log, **opts)
+        return job_response(start_job(chat, stream=True, title="writing a chat reply"))
     return job_response(start_job(tc.chat, ws, msgs, stream=True, **opts))
 
 

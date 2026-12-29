@@ -299,6 +299,27 @@ def split_of(r, split, shuffle=False):
     return sorted(idx[:k]), sorted(idx[k:])
 
 
+def held_out_traces(ws, r, held):
+    """Every saved chat that shows a held-out question: the test's own traces of them, and any other chat or earlier
+    test run that asked the same question. The edit must not be fitted to their activations."""
+    held = set(held)
+    if not held:
+        return []
+    items = [x for x in r["items"] if x["i"] in held]
+    asked = [" ".join(x["question"].split()) for x in items]
+    out = {x["trace"] for x in items if x.get("trace")}
+    root = tc.traces_dir(ws)
+    for p in root.glob("*/trace.json") if root.is_dir() else []:
+        try:
+            info = json.loads(p.read_text(encoding="utf-8"))
+            users = [" ".join(m["content"].split()) for m in info["messages"] if m["role"] == "user"]
+        except Exception:
+            continue
+        if any(u == q or u.startswith(q + " ") for u in users for q in asked):     # q + an instruction
+            out.add(info["id"])
+    return sorted(out)
+
+
 def list_tests(ws):
     d = tests_dir(ws)
     out = []
@@ -630,7 +651,11 @@ def recommend(ws, tid, layer=None, neurons=0, margin=1.0, use=None, split=None, 
     # are 10 or more): measured on the ones it was fitted to, the number would look better than it is.
     rt = list(a["right_traces"])
     unseen = rt[-max(3, len(rt) // 5):] if len(rt) >= 10 else []
-    fit = dict(keep=[t for t in rt if t not in set(unseen)] or None, check=(unseen or rt)[:20], exclude=unseen,
+    # nothing about the held-out questions may reach the computation, or the check on them means nothing
+    hidden = held_out_traces(ws, get_test(ws, tid), a["held"])
+    if hidden:
+        log(f"Leaving out {len(hidden)} saved chat(s) of held-out questions")
+    fit = dict(keep=[t for t in rt if t not in set(unseen)] or None, check=(unseen or rt)[:20], exclude=[*unseen, *hidden],
                protect=[p_ for p_ in a["protect"] if p_.get("trace") not in set(unseen)])
     if spread:
         model, _tok = tc.get_model(ws, a["weights"], log)

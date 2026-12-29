@@ -52,7 +52,8 @@ def edit_target(model, L, part="mlp"):
     if not 0 <= L < model.n_layer:
         raise ValueError(f"Layer must be 0–{model.n_layer - 1}")
     if not model.attribution_exact:
-        raise ValueError("This architecture merges several residual streams (Gemma 3n); Fix answers can't edit it yet")
+        raise ValueError("In this architecture a layer's output reaches the answer through later mixing steps "
+                         "(Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet")
     if part == "attn":
         return _attn_target(model, L)
     post = model.post_norm_names(L)[1]
@@ -74,9 +75,17 @@ def edit_target(model, L, part="mlp"):
         tg = {"kind": "dense", "tensor": f"blk.{L}.ffn_down.weight", "post": post, "ff": int(W.shape[1]), "W": W}
     if not isinstance(tg["W"], np.ndarray):
         raise ValueError("Fix answers needs the model fully in memory (not low-memory mode)")
+    _refuse_scaled(model, tg["tensor"])
     tg["part"] = "mlp"
     tg["layer"] = L
     return tg
+
+
+def _refuse_scaled(model, name):
+    """A weight the file multiplies by a scale tensor can't be edited directly: the change would be off by the scale."""
+    if name in getattr(model, "scaled", ()):
+        raise ValueError(f"{name} is multiplied by a separate scale tensor in this file, so it can't be fixed by "
+                         "editing it. Pick another layer.")
 
 
 def _attn_target(model, L):
@@ -90,6 +99,7 @@ def _attn_target(model, L):
     name = next((n for n, v in model.T.items() if v is W), None)
     if name is None:
         raise ValueError(f"Layer {L}: can't find the attention output tensor")
+    _refuse_scaled(model, name)
     b = model.T.get(name[:-len("weight")] + "bias") if name.endswith("weight") else None
     return {"part": "attn", "kind": "attn", "tensor": name, "post": model.post_norm_names(L)[0], "ff": int(W.shape[1]),
             "W": W, "bias": b, "layer": L}

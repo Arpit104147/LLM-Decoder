@@ -1,0 +1,173 @@
+"""
+The Study view's data (header only, nothing extracted): overview, storage, layers, values, tokenizer, maths, and the
+server's endpoints, on tiny models written here.
+
+    python tests/test_study.py
+"""
+import json
+import sys
+from pathlib import Path
+
+import gguf
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import test_trace_arch as ta          # noqa: E402
+import app as server                  # noqa: E402
+import gguf_core as core              # noqa: E402
+import study_core as sc               # noqa: E402
+import trace_core as tc               # noqa: E402
+
+ok = fail = 0
+
+
+def check(cond, msg):
+    global ok, fail
+    print(("  PASS  " if cond else "  FAIL  ") + msg)
+    ok, fail = ok + bool(cond), fail + (not cond)
+
+
+def make(name):
+    path = ta.TMP / f"{name}.gguf"
+    ta.write_model(ta.FAMILIES[name], path)
+    return str(path)
+
+
+# rows printed by llama.cpp's own qwen4exp_ple_rows (compiled from src/models/qwen4exp.cpp) for these settings:
+# (token, the two tokens before it, oldest first) -> rows
+PLE = {"n": 3, "per_gram": 2, "eos": 2, "multipliers": [11400714819323198485, 14029467366897019727, 1609587929392839161],
+       "offsets": [0, 100, 200, 300], "sizes": [97, 89, 83, 79]}
+PLE_ROWS = [((5, [7, 9]), [52, 179, 277, 355]), ((123456, [2, 9]), [51, 119, 206, 358]), ((40, [41, 2]), [71, 149, 205, 308]),
+            ((7, [None, None]), [57, 132, 216, 350]), ((2, [5, 6]), [32, 160, 216, 364])]
+
+
+def write_ngram_model(path):
+    toks, types, merges = ta.byte_vocab()
+    rng = np.random.default_rng(1)
+    w = gguf.GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.embedding_length", 16)
+    w.add_uint32("qwen4exp.embedding_length_per_layer_input", 4)
+    w.add_uint32("qwen4exp.ple.ngram_size", PLE["n"])
+    w.add_uint32("qwen4exp.ple.heads_per_ngram", PLE["per_gram"])
+    w.add_uint32("qwen4exp.ple.eos_token_id", len(toks) - 1)
+    w.add_array("qwen4exp.ple.layers", [1])
+    for key, values in (("layer_multipliers", PLE["multipliers"]), ("head_offsets", PLE["offsets"]), ("head_vocab_sizes", PLE["sizes"])):
+        w.add_key_value(f"qwen4exp.ple.{key}", values, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.UINT64)
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("gpt-2")
+    w.add_token_list(toks)
+    w.add_token_types(types)
+    w.add_token_merges(merges)
+    table = rng.standard_normal((379, 4)).astype(np.float32)
+    Wk = rng.standard_normal((8, 16)).astype(np.float32)
+    w.add_tensor("per_layer_token_embd.weight", table)
+    w.add_tensor("blk.1.ple_key.weight", Wk)
+    w.add_tensor("blk.1.ple_value.weight", Wk * 2)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return table, Wk, len(toks) - 1
+
+
+def ngram_checks(post):
+    got = [sc.ple_rows(PLE, t, p)[0] for (t, p), _r in PLE_ROWS]
+    check(got == [r for _c, r in PLE_ROWS], "n-gram hash gives llama.cpp's rows, including end-token and start-of-text cuts")
+    path = ta.TMP / "ngram.gguf"
+    table, Wk, eos = write_ngram_model(path)
+    r = post("/api/study/ngram", path=str(path), text="the tattoo")
+    check(r.status_code == 200, "n-gram explorer answers" + ("" if r.status_code == 200 else f": {r.json}"))
+    r = r.json
+    h = {**PLE, "eos": eos}
+    ids = [t["id"] for t in r["tokens"]]
+    want = sc.ple_rows(h, ids[2], ids[0:2])[0]
+    item = r["tokens"][2]
+    e = table[want].reshape(-1)
+    check(item["rows"] == want and np.allclose(item["values"], table[want], rtol=1e-3), "rows and their stored values")
+    check(np.isclose(item["key"]["norm"], np.linalg.norm(Wk @ e), rtol=1e-3) and item["value"]["size"] == 8, "key and value projections")
+    check(r["tokens"][0]["groups"][0]["cut"] and not r["tokens"][2]["groups"][1]["cut"], "a window before the start is marked")
+    check(post("/api/study/ngram", path=str(ta.TMP / "llama.gguf"), text="x").status_code == 400, "a model without the table is refused")
+
+
+def film_checks():
+    path = str(ta.TMP / "qwen3moe.gguf")
+    r = sc.film_values(path, "the tattoo sat")
+    model, tok, _meta = tc.load_file(path)
+    st, rec = tc.State(model.n_layer), tc.Recorder()
+    ids = [t["id"] for t in r["tokens"]]
+    lg = model.logits(model.forward(ids, st, rec))[-1]
+    check(r["top"][0][0] == tok.piece(int(np.argmax(lg))), "film: the likeliest next token is the model's")
+    a = r["layers"][0]["attention"]
+    check(len(a) == len(ids) and np.isclose(sum(w for _i, w in a), 1, atol=0.01), "film: attention weights of the last token add to 1")
+    check(r["layers"][0]["experts"]["ids"] == [int(x) for x in rec.cols["moe0_ids"][0][-1]], "film: the experts the run chose")
+    r = sc.film_values(str(ta.TMP / "llama.gguf"), "one tree")
+    check(len(r["layers"][1]["neurons"]) == 14 and len(r["embedding"][0]) == 24, "film: firing neurons and starting vectors")
+
+
+def main():
+    core.WORKSPACES = ta.TMP / "workspaces"            # generated code and scores go next to it, not into the project
+    core.WORKSPACES.mkdir()
+    path = make("qwen3moe")
+    o = sc.overview(path)
+    size = Path(path).stat().st_size
+    check(o["architecture"] == "qwen3moe" and len(o["layers"]) == o["n_layers"] == 4, "overview: architecture and layers")
+    check(sum(t["n"] for t in sc.open_model(path)["tensors"].values()) == o["params"], "overview: weight count")
+    stored = sum(g["bytes"] for g in o["storage"]["by_group"])
+    check(stored == sum(t["bytes"] for t in o["storage"]["by_type"]) and 0 < stored <= size, "storage adds up by part and by format")
+    check(all(g["group"] != "other" for g in o["storage"]["by_group"]), "every tensor has a description")
+    check(o["layers"][0]["kinds"] == ["attention", "MoE MLP"] and o["layers"][0]["state"], "layer kinds and what it remembers")
+
+    model, tok, _meta = tc.load_file(path)
+    text = "the tattoo sat on one seed"
+    r = sc.tokenize(path, text)
+    check(r["ids"] == tok.encode(text), "tokens are the engine's tokens")
+    check([i for p in r["pieces"] for i in p["ids"]] == r["ids"], "step-by-step pieces give the same ids")
+
+    v = sc.peek(path, "blk.1.attn_q.weight", row=3)
+    check(np.allclose(v["values"][0], model.T["blk.1.attn_q.weight"][3, :len(v["values"][0])], rtol=1e-3),
+          "values window shows the stored numbers")
+    v = sc.peek(path, "blk.0.ffn_up_exps.weight")
+    check(v["slice"] == [0] and np.allclose(v["values"][0], model.T["blk.0.ffn_up_exps.weight"][0][0, :10], rtol=1e-3),
+          "values of the first expert of a 3D tensor")
+    v = sc.peek(path, "output_norm.weight")
+    check(v["n_rows"] == 1 and len(v["values"]) == 1, "values of a 1D tensor")
+
+    p = sc.pipeline(path)
+    kinds = [op["kind"] for op in p["types"][0]["ops"]]
+    check(kinds == ["norm", "qkv", "rope", "attend", "attnout", "add", "norm", "router", "experts", "add"],
+          "the maths walks the layer in order")
+    refs = [t["name"] for ty in p["types"] for op in ty["ops"] for t in op["tensors"]]
+    check(refs and all(n in sc.open_model(path)["tensors"] for n in refs), "every tensor named in the maths is in the file")
+
+    for name in ("llama", "mamba2", "nemotron_h", "lfm3", "deepseek3", "jamba"):
+        try:
+            x = make(name)
+            sc.overview(x), sc.pipeline(x), sc.tokenize(x, "the cat")
+            check(True, f"{name}: study data builds")
+        except Exception as e:
+            check(False, f"{name}: {type(e).__name__}: {e}")
+    check("rope" not in [op["kind"] for ty in sc.pipeline(str(ta.TMP / "nemotron_h.gguf"))["types"] for op in ty["ops"]],
+          "no position rotation is shown for a model without it")
+
+    c = server.app.test_client()
+    post = lambda url, **b: c.post(url, data=json.dumps(b), content_type="application/json")
+    r = post("/api/study/open", path=path)
+    check(r.status_code == 200 and r.json["overview"]["code"]["supported"], "open a model file")
+    check(post("/api/study/open", path=str(ta.TMP / "nothing.gguf")).status_code == 400, "a missing file is refused")
+    check(post("/api/study/open", path=__file__).status_code == 400, "a file that isn't a model is refused")
+    check(post("/api/study/tokenize", path=path, text="one tree").json["ids"], "tokenize through the server")
+    check(post("/api/study/tensor", path=path, name="nope").status_code == 400, "an unknown tensor is refused")
+    r = post("/api/study/code", path=path).json
+    f = Path(r["file"])
+    check(f.is_file() and ta.TMP in f.parents and "def moe(" in r["code"], "generated code is returned and saved")
+    check(isinstance(c.get("/api/study/models").json, list), "list of models on this computer")
+    ngram_checks(post)
+    film_checks()
+    print(f"\n{ok} passed, {fail} failed")
+    sys.exit(1 if fail else 0)
+
+
+if __name__ == "__main__":
+    main()

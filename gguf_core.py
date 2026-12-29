@@ -26,20 +26,25 @@ import traceback
 from pathlib import Path
 
 import numpy as np
-from gguf import GGUFReader, GGUFWriter, GGUFValueType as VT, GGMLQuantizationType as QT
-from gguf.quants import dequantize, quantize
+from gguf import GGUFWriter, GGUFValueType as VT, GGMLQuantizationType as QT
+from gguf.constants import GGML_QUANT_SIZES
+from gguf.quants import IQ4_NL, NVFP4, quantize
+
+from gguf_compat import GGUFReader, Q2_0, binary_codes, dequantize, encode_blocks, quant_type
 
 ROOT = Path(__file__).resolve().parent
-WORKSPACES = ROOT / "workspaces"
+# the packaged app is read-only, so it points LLMDECODER_DATA at a folder in your home
+WORKSPACES = Path(os.environ.get("LLMDECODER_DATA") or ROOT) / "workspaces"
 PSEUDO_KEYS = {"GGUF.version", "GGUF.tensor_count", "GGUF.kv_count",   # reader-only, not real metadata
                "split.no", "split.count", "split.tensors.count"}      # split bookkeeping; exports are one file
 SPLIT_RX = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<n>\d{5})\.gguf$", re.I)
 CHUNK_VALUES = 4_000_000     # numbers decoded at once when streaming a tensor (~16 MB as float32)
-# types the gguf Python library can re-quantize; others (Q4_K, Q6_K, IQ*) fall back to F16 when edited
+# Codecs provided by gguf, plus the local block encoders in gguf_compat and kquants.
 REQUANTIZABLE = {QT.BF16, QT.Q4_0, QT.Q4_1, QT.Q5_0, QT.Q5_1, QT.Q8_0, QT.TQ1_0, QT.TQ2_0, QT.MXFP4}
+EXTRA_ENCODERS = {QT.Q1_0, Q2_0, QT.NVFP4, QT.IQ4_NL}
 INT_TYPES = {QT.I8: np.int8, QT.I16: np.int16, QT.I32: np.int32, QT.I64: np.int64}
+EXACT_TYPES = ("F64", "I8", "I16", "I32", "I64")     # tensor types whose numbers don't fit a float32
 PLAIN_TYPES = {QT.F32, QT.F16, QT.F64, *INT_TYPES}
-CHANGE_RTOL, CHANGE_ATOL = 1e-6, 1e-9  # ignore rounding noise when a CSV was re-saved by Excel
 # tensors whose output is added to the residual stream; zeroing them makes a layer pass-through
 RESIDUAL_OUT = ("attn_output.", "ffn_down.", "ffn_down_exps.", "ffn_down_shexp.", "ssm_out.",
                 "shortconv.out_proj.", "time_mix_output.", "channel_mix_value.")  # + LFM conv, RWKV
@@ -140,11 +145,31 @@ def full_tensor(t):
     return _decode(t.data, t.tensor_type).reshape(natural_shape(t))
 
 
+def tensor_tile(t, r0, nr, c0, nc):
+    """Decode a rectangle, touching only the overlapping rows and quantization blocks.
+
+    Coordinates use the 2D GGML view, so a 1D vector occupies one row.
+    """
+    rows, cols = tensor_dims(t)
+    if min(r0, nr, c0, nc) < 0 or r0 > rows or c0 > cols:
+        raise ValueError(f"Tile is outside the {rows} x {cols} tensor")
+    r1, c1 = min(rows, r0 + nr), min(cols, c0 + nc)
+    if r1 == r0 or c1 == c0:
+        return np.empty((r1 - r0, c1 - c0), dtype=np.float32)
+    bs, ts = GGML_QUANT_SIZES[t.tensor_type]
+    raw = t.data.reshape(rows, -1)
+    if raw.dtype != np.uint8:
+        return _decode(raw[r0:r1, c0:c1], t.tensor_type)
+    start, end = c0 // bs, (c1 + bs - 1) // bs
+    block = _decode(raw[r0:r1, start * ts:end * ts], t.tensor_type)
+    return block[:, c0 - start * bs:c1 - start * bs]
+
+
 def window_array(t, layout, wr, wc):
     """The part of a tensor shown in its CSV: 'matrix' = top-left wr x wc, 'column' = 1D as one column."""
     if layout == "column":
-        return load_rows(t, 1)[0, :wr].reshape(-1, 1)
-    return load_rows(t, wr)[:, :wc]
+        return tensor_tile(t, 0, 1, 0, wr).reshape(-1, 1)
+    return tensor_tile(t, 0, wr, 0, wc)
 
 
 # ============================================================== raw storage (how a number is really stored)
@@ -163,6 +188,21 @@ def _decode_block(qtype, b):
     """Decode one quantized block into its stored parts. Returns (fields, q, per-value scale, per-value offset,
     formula). value[i] = scale[i] * q[i] - offset[i]."""
     b = np.frombuffer(bytes(b), dtype=np.uint8).astype(np.int64)
+    if qtype in (QT.Q1_0, Q2_0):
+        d = _f16(b, 0)
+        q = binary_codes(b[2:].astype(np.uint8), qtype)
+        label = "1-bit sign" if qtype == QT.Q1_0 else "2-bit code minus 1"
+        return {"d (scale, f16)": d}, q, np.full(len(q), d), np.zeros(len(q)), f"value = d × q ({label})"
+    if qtype == QT.NVFP4:
+        scales = NVFP4.ue4m3_to_fp32(b[:4].astype(np.uint8))
+        pairs = b[4:].reshape(4, 8)
+        q = np.asarray(NVFP4.kvalues)[np.concatenate([pairs & 15, pairs >> 4], axis=1)].reshape(-1)
+        return ({"UE4M3 bytes": b[:4].tolist(), "scales (one per 16 weights)": scales.tolist()},
+                q, np.repeat(scales, 16), np.zeros(64), "value = (UE4M3 scale ÷ 2) × doubled E2M1 value")
+    if qtype == QT.IQ4_NL:
+        d = _f16(b, 0)
+        q = np.asarray(IQ4_NL.kvalues)[np.concatenate([b[2:] & 15, b[2:] >> 4])]
+        return {"d (scale, f16)": d}, q, np.full(32, d), np.zeros(32), "value = d × IQ4_NL codebook entry"
     if qtype == QT.Q8_0:
         d = _f16(b, 0)
         q = b[2:34].astype(np.int8).astype(np.int64)
@@ -225,7 +265,6 @@ def _decode_block(qtype, b):
 
 def raw_storage(t, row, col):
     """Exactly how element [row, col] of tensor `t` is stored in the file."""
-    from gguf.constants import GGML_QUANT_SIZES
     rows, cols = tensor_dims(t)
     if not (0 <= row < rows and 0 <= col < cols):
         raise ValueError(f"[{row}, {col}] is outside {rows} x {cols}")
@@ -331,7 +370,7 @@ def _shape_fields(numpy_shape, info):
 
 
 def _csv_fmt(e):
-    return "%.17g" if e["type"] in ("F64", "I8", "I16", "I32", "I64") else "%.9g"
+    return "%.17g" if e["type"] in EXACT_TYPES else "%.9g"
 
 
 def write_csv(d, e, arr):
@@ -629,7 +668,7 @@ def _same_model(d, info, ot):
     for e in sample:
         try:
             cur, base = read_csv(d / e["csv"]), entry_window(d, ot, e)
-            same += cur.shape == base.shape and bool(np.isclose(cur, base, rtol=CHANGE_RTOL, atol=CHANGE_ATOL, equal_nan=True).mean() > 0.9)
+            same += cur.shape == base.shape and bool(np.isclose(cur, base, rtol=1e-6, atol=1e-9, equal_nan=True).mean() > 0.9)
         except Exception:
             pass
     return same * 2 >= len(sample)
@@ -738,6 +777,24 @@ def _apply_csv(full, new, mask, e):
     return full
 
 
+def changed_mask(new, base, type_name):
+    """True where `new` is a real edit of `base`, not just the same number written with fewer digits.
+
+    A float tensor's value is unchanged if it is the same float32, or is `base` rounded to 8 significant digits (what
+    a re-saved CSV does). Anything else counts, however small. F64 and integer tensors must match exactly."""
+    new, base = np.asarray(new, np.float64), np.asarray(base, np.float64)
+    changed = ~((new == base) | (np.isnan(new) & np.isnan(base)))
+    if type_name in EXACT_TYPES:
+        return changed
+    with np.errstate(over="ignore"):
+        changed &= np.float32(new) != np.float32(base)
+    for i in zip(*np.nonzero(changed)):
+        b = float(base[i])
+        # "%.8g" of the value itself, or of its "%.9g" text (how weights/*.csv files are written)
+        changed[i] = float(new[i]) not in (float("%.8g" % b), float("%.8g" % float("%.9g" % b)))
+    return changed
+
+
 def csv_changes(d, ot, man=None, only_touched=True):
     """{tensor name: (new window, changed mask, entry)} for every CSV whose numbers differ from its base."""
     out = {}
@@ -756,7 +813,7 @@ def csv_changes(d, ot, man=None, only_touched=True):
             raise ValueError(f"{e['csv']}: has {new.shape[0]} x {new.shape[1]} numbers but must have "
                              f"{base.shape[0]} x {base.shape[1]} (don't add or remove rows/columns; "
                              f"use Grow model -> insert rows/columns instead)")
-        mask = ~np.isclose(new, base, rtol=CHANGE_RTOL, atol=CHANGE_ATOL, equal_nan=True)
+        mask = changed_mask(new, base, e["type"])
         if mask.any():
             out[e["name"]] = (new, mask, e)
     return out
@@ -847,15 +904,12 @@ def base_tile(d, ot, e, r0, nr, c0, nc):
             return np.zeros((r1 - r0, 1))
         if e["source"] == "npy":
             return np.array(np.load(d / e["npy"], mmap_mode="r").reshape(-1)[r0:r1], dtype=np.float64).reshape(-1, 1)
-        return load_rows(ot[e["orig"]], 1)[0, r0:r1].astype(np.float64).reshape(-1, 1)
+        return tensor_tile(ot[e["orig"]], 0, 1, r0, r1 - r0).astype(np.float64).reshape(-1, 1)
     if e["source"] == "zeros":
         return np.zeros((r1 - r0, c1 - c0))
     if e["source"] == "npy":
         return np.array(np.load(d / e["npy"], mmap_mode="r").reshape(e["matrix"])[r0:r1, c0:c1], dtype=np.float64)
-    t = ot[e["orig"]]
-    rows, cols = tensor_dims(t)
-    chunk = t.data.reshape(rows, -1)[r0:r1]
-    return _decode(chunk, t.tensor_type).reshape(r1 - r0, cols)[:, c0:c1].astype(np.float64)
+    return tensor_tile(ot[e["orig"]], r0, nr, c0, nc).astype(np.float64)
 
 
 def tile(d, ot, e, r0, nr, c0, nc):
@@ -869,7 +923,7 @@ def tile(d, ot, e, r0, nr, c0, nc):
         rr, cc = min(r1, wr, csv.shape[0]), min(c1, wc, csv.shape[1])
         part, b = csv[r0:rr, c0:cc], cur[: rr - r0, : cc - c0]
         # only real edits count: CSV text of an unchanged float32 is not bit-identical to it
-        edited = ~np.isclose(part, b, rtol=CHANGE_RTOL, atol=CHANGE_ATOL, equal_nan=True)
+        edited = changed_mask(part, b, e["type"])
         b[edited] = part[edited]
     for (r, c), v in load_sparse(d, e).items():
         if r0 <= r < r1 and c0 <= c < c1:
@@ -880,7 +934,7 @@ def tile(d, ot, e, r0, nr, c0, nc):
 def _same_value(e, a, b):
     if a != a and b != b:
         return True
-    if e["type"] in ("F64", "I8", "I16", "I32", "I64"):
+    if e["type"] in EXACT_TYPES:
         return a == b
     return np.float32(a) == np.float32(b)
 
@@ -1175,8 +1229,8 @@ def _structural(fn):
 def _editable_type(type_name, ndim):
     """Output type for a re-encoded tensor: keep it if we can write it, else F16 (2D+) / F32 (1D)."""
     import kquants
-    qt = QT[type_name]
-    if qt in PLAIN_TYPES or qt in REQUANTIZABLE or qt.name in kquants.ENCODERS:
+    qt = quant_type(type_name)
+    if qt in PLAIN_TYPES or qt in REQUANTIZABLE or qt in EXTRA_ENCODERS or qt.name in kquants.ENCODERS:
         return type_name
     return "F16" if ndim >= 2 else "F32"
 
@@ -1520,7 +1574,7 @@ def import_xlsx(ws, path=None, log=print):
                                 raise ValueError(f"Sheet '{sheet}' cell R{r + 1}C{c + 1}: {v!r} is not a number")
                     elif v is None:
                         raise ValueError(f"Sheet '{sheet}' cell R{r + 1}C{c + 1} is empty (don't delete numbers)")
-            mask = ~np.isclose(vals, cur, rtol=CHANGE_RTOL, atol=CHANGE_ATOL, equal_nan=True)
+            mask = changed_mask(vals, cur, e["type"])
             if mask.any():
                 cur[mask] = vals[mask]
                 updates.append((e, cur))
@@ -1788,7 +1842,7 @@ class Weights:
 def _encode(arr, numpy_shape, type_name, orig_type=None, orig_tensor=None):
     """Encode floats as `type_name`. Returns (data, raw_dtype or None, written type, note)."""
     arr = np.asarray(arr).reshape(numpy_shape)
-    tt = QT[type_name]
+    tt = quant_type(type_name)
     if tt == QT.F32:
         return arr.astype(np.float32), None, "F32", ""
     if tt == QT.F16:
@@ -1798,7 +1852,6 @@ def _encode(arr, numpy_shape, type_name, orig_type=None, orig_tensor=None):
     if tt in INT_TYPES:
         info = np.iinfo(INT_TYPES[tt])
         return np.clip(np.rint(arr), info.min, info.max).astype(INT_TYPES[tt]), None, tt.name, ""
-    from gguf.constants import GGML_QUANT_SIZES
     bs, ts = GGML_QUANT_SIZES[tt]
     shape = tuple(int(x) for x in numpy_shape)
     rows, cols = (int(np.prod(shape[:-1])) if len(shape) > 1 else 1), shape[-1]
@@ -1833,6 +1886,8 @@ def _quantize_blocks(vals, qt):
     """vals: (k, block_size) floats -> (k, block_bytes) uint8, or None if no encoder exists for qt."""
     import kquants
     vals = np.ascontiguousarray(vals, dtype=np.float32).reshape(len(vals), -1)
+    if qt in EXTRA_ENCODERS:
+        return encode_blocks(vals, qt)
     if qt.name in kquants.ENCODERS:
         return kquants.quantize_blocks(vals, qt.name)
     if qt in REQUANTIZABLE:
@@ -1848,7 +1903,6 @@ _ENCODER_OK = {}
 
 def _has_encoder(tt):
     if tt not in _ENCODER_OK:
-        from gguf.constants import GGML_QUANT_SIZES
         _ENCODER_OK[tt] = _quantize_blocks(np.zeros((1, GGML_QUANT_SIZES[tt][0]), np.float32), tt) is not None
     return _ENCODER_OK[tt]
 
@@ -1858,8 +1912,7 @@ PLAIN_NP = {QT.F32: np.float32, QT.F16: np.float16, QT.F64: np.float64, **INT_TY
 
 def _written_type(e, target):
     """The type a modified tensor is really written as (types without a Python encoder fall back to F16/F32)."""
-    from gguf.constants import GGML_QUANT_SIZES
-    tt = QT[target]
+    tt = quant_type(target)
     if tt in PLAIN_NP:
         return tt
     if int(e["numpy_shape"][-1]) % GGML_QUANT_SIZES[tt][0] == 0 and _has_encoder(tt):
@@ -1868,7 +1921,6 @@ def _written_type(e, target):
 
 
 def _type_bytes(tt, n_elements):
-    from gguf.constants import GGML_QUANT_SIZES
     bs, ts = GGML_QUANT_SIZES[tt]
     return int(n_elements) // bs * ts
 
@@ -1930,11 +1982,10 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None):
     processed a few million numbers at a time into a temporary file next to the export. For a tensor that
     keeps its quantized type, only the rows holding edits are decoded and only the edited blocks re-encoded.
     Returns (array for the writer, raw dtype or None, written type name, note, values that differ in the file)."""
-    from gguf.constants import GGML_QUANT_SIZES
     rows, cols, base, t = _row_source(d, ot, e)
     shape = tuple(int(x) for x in e["numpy_shape"])
     tt = _written_type(e, target)
-    note = "" if tt == QT[target] else f"{orig_type or target} has no encoder in Python; stored as {tt.name}"
+    note = "" if tt == quant_type(target) else f"{orig_type or target} has no encoder in Python; stored as {tt.name}"
     count = e["source"] == "original" and not e.get("added")
     by_row = {}
     for i, v in ed.items():
@@ -2093,7 +2144,7 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
     w, edits, modified, counts, newp = _apply_all_edits(d, ot, man, log=log, extra_computed=extra_computed)
 
     def target_of(e):
-        if exact and QT[e["type"]] not in (QT.F32, QT.F64, *INT_TYPES):
+        if exact and quant_type(e["type"]) not in (QT.F32, QT.F64, *INT_TYPES):
             return "F32"                  # F16 keeps only ~3-4 digits; F32 keeps every digit shown in the grid
         return e["type"]
 
@@ -2141,7 +2192,7 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
                                                      ot[e["orig"]] if e["source"] == "original" else None)
                     n = None
                     if e["source"] == "original" and not e.get("added"):
-                        written = _decode(data, QT[tname] if raw is None else raw).reshape(e["numpy_shape"])
+                        written = _decode(data, quant_type(tname) if raw is None else raw).reshape(e["numpy_shape"])
                         n = _diff_count(written, full_tensor(ot[e["orig"]]))
                         del written
                 else:
