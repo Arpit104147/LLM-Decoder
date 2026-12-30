@@ -131,6 +131,9 @@ def main():
     v = sc.peek(path, "blk.0.ffn_up_exps.weight")
     check(v["slice"] == [0] and np.allclose(v["values"][0], model.T["blk.0.ffn_up_exps.weight"][0][0, :10], rtol=1e-3),
           "values of the first expert of a 3D tensor")
+    v = sc.peek(path, "blk.0.ffn_up_exps.weight", row=1, column=3, indices=[1])
+    check(np.array_equal(v["values"][0], model.T["blk.0.ffn_up_exps.weight"][1][1, 3:13])
+          and v["offset"] > 0 and v["shard"] == Path(path).name, "arbitrary expert, row and column with storage coordinates")
     v = sc.peek(path, "output_norm.weight")
     check(v["n_rows"] == 1 and len(v["values"]) == 1, "values of a 1D tensor")
 
@@ -162,6 +165,17 @@ def main():
     r = post("/api/study/code", path=path).json
     f = Path(r["file"])
     check(f.is_file() and ta.TMP in f.parents and "def moe(" in r["code"], "generated code is returned and saved")
+    native = post("/api/study/code", path=path, mode="native").json
+    check("llama-server" in native["code"] and Path(native["file"]).is_file(), "native runner is available separately")
+    events = []
+    live = sc.live_path(path, "one tree", max_new=1, emit=events.append, log=lambda _: None)
+    route = [e for e in events if e["event"] == "layer"]
+    check([e["layer"] for e in route] == [0, 1, 2, 3] and route[0]["points"][-1]["experts"],
+          "live graph visits real layers and reports the chosen experts")
+    pred = sc.live_probe(path, live["probe"], len(events[0]["tokens"]) - 1, 3, 1, log=lambda _: None)
+    check(pred["candidates"][0]["id"] == events[-1]["candidates"][0]["id"], "last layer probe agrees with the output head")
+    copy = sc.export_original(path, log=lambda _: None)
+    check((Path(copy["path"]) / Path(path).name).read_bytes() == Path(path).read_bytes(), "original export preserves all file bytes")
     check(isinstance(c.get("/api/study/models").json, list), "list of models on this computer")
     ngram_checks(post)
     film_checks()

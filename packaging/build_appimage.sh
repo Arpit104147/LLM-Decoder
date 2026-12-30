@@ -38,7 +38,7 @@ cp "$ROOT/packaging/llm-decoder.desktop" "$AD/"
 "$PY" "$ROOT/packaging/icon.py" "$AD/llm-decoder.svg" "$AD/llm-decoder.png"
 cp "$AD/llm-decoder.png" "$AD/usr/share/icons/hicolor/256x256/apps/"
 ln -s llm-decoder.png "$AD/.DirIcon"
-LD_LIBRARY_PATH="$AD/usr/lib" "$AD/usr/bin/python$VER" -m compileall -q -j 0 "$AD/usr/lib" "$AD/usr/app" > /dev/null || true
+LD_LIBRARY_PATH="$AD/usr/lib" "$AD/usr/bin/python$VER" -m compileall -q -j 1 "$AD/usr/lib" "$AD/usr/app" > /dev/null
 
 echo "Packing…"
 RT="$ROOT/packaging/runtime-x86_64"
@@ -49,6 +49,7 @@ elif [ ! -f "$RT" ]; then
 fi
 OUT="$ROOT/dist/LLM_Decoder-x86_64.AppImage"
 mksquashfs "$AD" "$WORK/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -quiet -no-progress
-cat "$RT" "$WORK/app.squashfs" > "$OUT"
-chmod +x "$OUT"
+cat "$RT" "$WORK/app.squashfs" > "$OUT.partial"
+chmod +x "$OUT.partial"
+mv -f "$OUT.partial" "$OUT"
 echo "Built $OUT ($(du -h "$OUT" | cut -f1))"

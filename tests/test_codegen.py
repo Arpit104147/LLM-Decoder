@@ -17,8 +17,6 @@ import codegen as cg                  # noqa: E402
 
 DEFAULT = ("llama", "llama3-ropefreqs", "qwen3moe", "deepseek3", "gpt-oss", "gemma3", "mamba2", "jamba", "nemotron_h",
            "lfm3", "rwkv7", "gemma3n", "falcon-h1")
-# 4-bit MXFP4: llama.cpp rounds the numbers flowing through these matrices, the generated program doesn't
-ROUNDED = {"gpt-oss-mxfp4": 80.0}
 ok = fail = 0
 
 
@@ -46,7 +44,7 @@ def main():
             imported |= {n.module.split(".")[0] for n in ast.walk(ast.parse(code)) if isinstance(n, ast.ImportFrom)}
             own = imported & {p.stem for p in cg.ROOT.glob("*.py")}
             r = cg.score(path, code, prompts=["the tattoo sat", "one seed, one tree"], n_new=6)
-            good = r["agreement"] >= ROUNDED[name] if name in ROUNDED else r["passed"]
+            good = r["passed"]
             check(good and not own, f"{name:20s} agrees with llama.cpp on {r['agreement']}% of {r['positions']} predictions "
                                     f"(avg probability difference {r['difference']:.1e}), {len(code.splitlines())} lines"
                   + (f"  IMPORTS THE APP: {own}" if own else ""))

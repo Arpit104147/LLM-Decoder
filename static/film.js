@@ -114,12 +114,12 @@ const SCENES = {
     return [-6, -1, -3, 6, 2.4, 2.6];
   },
   embed(f, t, d) {
-    const toks = d.tokens.slice(-8), i = Math.floor(t / 2.4) % toks.length, u = (t % 2.4) / 2.4, row = Math.floor(rnd(toks[i].id) * 12);
+    const token = d.tokens.at(-1), u = (t % 2.4) / 2.4, row = Math.floor(rnd(token.id) * 12);
     f.pegs(-3, 0, -1, 12, 12, .34, (j, c, r) => [r === row ? .5 + .3 * rnd(j) : .12, r === row ? "a" : "n"], { top: 1 });
     f.text(`E: ${num(d.o.vocab)} rows × ${num(d.o.hidden)}`, -3, 2, -2.8, { sz: .34 });
-    const values = (d.real && d.real.embedding && d.real.embedding[d.tokens.length - toks.length + i]) || sample(toks[i].id, 24);
+    const values = d.embedding || sample(token.id, 24);
     const e = ease(u, .25, .7); vector(f, mix(-3, 3, e), mix(-1 + (row - 5.5) * .34, 1.2, e), values, { y: Math.sin(e * Math.PI) * 1.4, cell: .24, grow: e * .9 + .1 });
-    f.B(-6.2, 0, 1.6, 1.8, .8, .8, "l", { t: vis(toks[i].text), fs: .36 }); f.text(`id ${toks[i].id}`, -6.2, 1.2, 1.6, { sz: .3 });
+    f.B(-6.2, 0, 1.6, 1.8, .8, .8, "l", { t: vis(token.text), fs: .36 }); f.text(token.id == null ? "token ID" : `id ${token.id}`, -6.2, 1.2, 1.6, { sz: .3 });
     f.arc([-5.3, .6, 1.6], [-4.9, .5, -1 + (row - 5.5) * .34], 1, { k: "a", dot: clamp(u * 3) });
     f.text("its starting vector", 3, -.3, 2, { k: "a", al: e });
     return [-7.2, -.8, -3.2, 6.6, 2.8, 2.4];
@@ -145,7 +145,8 @@ const SCENES = {
     return [-6.6, -.4, -3.4, 9.6, 2.2, 3.4];
   },
   rope(f, t, d) {
-    const base = d.layer.ropeBase || 10000, n = d.layer.nrot || d.layer.hd || 64, pos = Math.floor(t / 1.4) % 9, turn = pos + ease((t % 1.4) / 1.4, .5, 1);
+    const base = d.layer.ropeBase || 10000, n = d.layer.nrot || d.layer.hd || 64;
+    const pos = d.position, turn = pos * ease(t, .5, 2.5);
     [0, 1, 2, 3].forEach((q, j) => {
       const i = Math.round(q * (n / 2 - 1) / 3), th = Math.pow(base, -2 * i / n), x = -4.8 + j * 3.2, a = turn * th * (j === 0 ? 1 : j === 1 ? 4 : j === 2 ? 14 : 40);
       const circle = []; for (let k = 0; k <= 36; k++) circle.push([x + Math.cos(k / 36 * TAU) * 1.2, 1.6 + Math.sin(k / 36 * TAU) * 1.2, 0]);
@@ -264,7 +265,7 @@ const SCENES = {
     return [-6.4, -.6, -2, 6.8, 2.4, 2.6];
   },
   loop(f, t, d) {
-    const u = (t * .7) % 3, pass = Math.floor(u) + 1;
+    const u = (t * .7) % Math.max(1, d.loopPasses), pass = Math.floor(u) + 1;
     [0, 1, 2].forEach(i => f.B(0, i * 1.1, 0, 4, .9, 2.4, "a", { t: ["first block of the loop", "…", "last block of the loop"][i], fs: .34 }));
     const p = []; for (let j = 0; j <= 20; j++) { const a = j / 20; p.push([2 + Math.sin(a * Math.PI) * 2, mix(2.6, .5, a), 0]); }
     f.line(p, { k: "a", w: 2.4, dot: u % 1 }); f.text(`pass ${pass}`, 4.6, 1.6, 0, { a: "left", k: "a", big: 1, sz: .5 }); f.text("same weights, used again", 0, -.7, 1.6, { sz: .32 });
@@ -285,11 +286,20 @@ const SCENES = {
     return [-6.4, -.8, -K * .6 - .4, 6.4, 2.6, K * .6 + .6];
   },
   sweep(f, t, d) {
-    const n = d.o.layers.length, at = Math.min(n - 1, Math.floor(t * Math.max(5, n / 6)));
-    d.o.layers.forEach((l, i) => { const col = d.color(l), x = -5.4 + (i % 16) * .72, z = -2 + Math.floor(i / 16) * 1.1; f.B(x, 0, z, .56, i <= at ? .9 : .3, .8, i <= at ? "a" : "n", { col, layer: l.index }); });
-    f.text(`layer ${d.o.layers[at].index} of ${n}: the same kinds of steps, different weights`, 0, 2.6, -2, { sz: .36 });
-    f.text("click a layer to watch it", 0, -.7, -2 + Math.ceil(n / 16) * 1.1, { sz: .3, k: "m" });
+    const n = d.o.layers.length, active = d.visits[Math.min(d.visits.length - 1, Math.floor(t * Math.max(5, d.visits.length / 6)))];
+    d.o.layers.forEach((l, i) => {
+      const on = l.index === active?.layer;
+      const x = -5.4 + (i % 16) * .72, z = -2 + Math.floor(i / 16) * 1.1;
+      f.B(x, 0, z, .56, on ? 1.1 : .35, .8, on ? "a" : "n", { col: d.color(l), layer: l.index });
+    });
+    if (active) f.text(`Layer ${active.layer} · pass ${active.pass}`, 0, 2.6, -2, { sz: .38, k: "a" });
     return [-6.2, -.8, -2.8, 6.2, 3, -1.4 + Math.ceil(n / 16) * 1.1];
+  },
+  stored(f, t, d) {
+    const refs = d.op.tensors.slice(0, 5);
+    refs.forEach((ref, i) => matrix(f, (i - (refs.length - 1) / 2) * 2.3, 0, ref.part, stDims(ref.shape),
+      { w: 1.9, h: 1.1 + .2 * i, k: i === Math.floor(t) % refs.length ? "a" : "n" }));
+    return [-6, -.6, -1, 6, 3, 1];
   },
   final(f, t, d) {
     const top = (d.realTop || [["?", .42], ["…", .18], ["…", .11], ["…", .07], ["…", .05]]).slice(0, 5), e = ease(t, 1.4, 2.6);
@@ -314,33 +324,51 @@ const KIND_COLOR = { norm: null, qkv: "attn", rope: "attn", attend: "attn", attn
 const cssColor = name => getComputedStyle(document.documentElement).getPropertyValue("--t-" + name).trim() || "#338ced";
 const layerColor = l => cssColor(l.kinds.includes("linear attention") ? "linear" : l.kinds.includes("state-space") ? "ssm" : l.kinds.includes("attention") ? "attn" : l.kinds.includes("MoE MLP") ? "moe" : l.kinds.includes("MLP") ? "mlp" : "other");
 
-const F = { i: 0, t: 0, playing: true, speed: 1, pick: {}, text: null, values: null, tokens: [], ngram: null };
+const F = { i: 0, t: 0, playing: true, speed: 1, pick: {}, text: null, values: null,
+  tokens: [], ngram: null, position: null, order: "tour" };
 
 function layerFacts(o, p, li) {
   const l = o.layers.find(x => x.index === li), get = k => { const s = o.settings.find(x => x.key.endsWith("." + k)); return s ? s.value : null; };
   const per = (k, i) => { const v = get(k); if (v == null) return null; const m = String(v).match(/\(per layer/); if (!m) return parseFloat(v); return null; };
-  const shape = part => (l.tensors.find(t => t.part === part) || {}).shape;
+  const shape = part => l?.tensors.find(t => t.part === part)?.shape;
   const up = shape("ffn_up.weight"), ex = shape("ffn_up_exps.weight") || shape("ffn_gate_up_exps.weight"), gi = shape("ffn_gate_inp.weight");
   const q = shape("attn_q.weight"), kv = shape("attn_k.weight"), qkv = shape("attn_qkv.weight");
   const hd = per("attention.key_length") || (per("attention.head_count") ? Math.round(o.hidden / per("attention.head_count")) : 64);
   const heads = q ? Math.round(q[0] / hd) : per("attention.head_count") || 8;
   return { index: li, streams: per("hyper_connection.count"), heads, kv: kv ? Math.max(1, Math.round(kv[0] / hd)) : per("attention.head_count_kv") || heads, hd,
     experts: gi ? gi[0] : ex ? ex[0] : null, used: per("expert_used_count") || 2, width: up ? up[0] : 0,
-    nrot: per("rope.dimension_count") || hd, ropeBase: per("rope.freq_base"), window: l.notes.includes("sliding window") ? per("attention.sliding_window") : null,
+    nrot: per("rope.dimension_count") || hd, ropeBase: per("rope.freq_base"), window: l?.notes.includes("sliding window") ? per("attention.sliding_window") : null,
     kernel: per("ssm.conv_kernel") || per("ple.conv_kernel") || (shape("shortconv.conv.weight") || [])[1], tableRows: (o.storage.globals.find(t => t.name === "per_layer_token_embd.weight") || { shape: [0] }).shape[0], qkv };
 }
 
-/* the list of steps: before the layers, one layer of every type (or the ones picked), the rest, the end */
 function buildSteps(o, p) {
-  const steps = p.pre.map(op => ({ op, layer: null }));
-  p.types.forEach(ty => {
-    const li = F.pick[ty.key] ?? ty.layers[0], l = o.layers.find(x => x.index === li);
+  const start = p.pre.map(op => ({ op, layer: null }));
+  const steps = [...start];
+  const visits = p.visits ?? [];
+  if (visits.length) steps.push({ op: { kind: "sweep", title: "The token’s route",
+    say: `${visits.length} layer visits in order. Select a layer to inspect its operations.`,
+    math: [], tensors: [], status: "metadata" }, layer: null });
+  const layerSteps = (ty, li, pass) => {
+    const l = o.layers.find(x => x.index === li);
     ty.ops.forEach((op, n) => {
-      const tensors = op.tensors.map(ref => { const m = ref.name.match(/^blk\.(\d+)\.(.+)$/); if (!m) return ref; const t = l.tensors.find(x => x.part === m[2]); return t ? { part: ref.part, name: t.name, shape: t.shape, type: t.type } : ref; });
-      steps.push({ op: { ...op, tensors }, layer: li, type: ty, n });
+      const tensors = op.tensors.flatMap(ref => {
+        const m = ref.name.match(/^blk\.(\d+)\.(.+)$/);
+        if (!m) return [ref];
+        const tensor = l.tensors.find(x => x.part === m[2]);
+        return tensor ? [{ ...tensor, part: ref.part }] : [];
+      });
+      steps.push({ op: { ...op, tensors }, layer: li, type: ty, n, pass });
     });
-  });
-  steps.push({ op: { kind: "sweep", title: `The other layers`, say: `All ${o.layers.length} layers run one after another, each adding to the same vector.`, math: ["for each layer: the mixer's steps, then the MLP's, as shown"], tensors: [], status: p.types[0].ops[0].status }, layer: null });
+  };
+  if (F.order === "execution") {
+    const layers = new Map(p.types.flatMap(ty => ty.layers.map(i => [i, ty])));
+    visits.forEach(({ layer, pass }) => { if (layers.has(layer)) layerSteps(layers.get(layer), layer, pass); });
+  } else {
+    p.types.forEach(ty => {
+      const { layer, pass } = F.pick[ty.key] ?? { layer: ty.layers[0], pass: 1 };
+      layerSteps(ty, layer, pass);
+    });
+  }
   p.post.forEach(op => steps.push({ op, layer: null }));
   return steps;
 }
@@ -348,30 +376,50 @@ function buildSteps(o, p) {
 window.STUDY_FILM = F;
 STUDY_TABS.splice(1, 0, { id: "film", label: "Film", show(box) {
   const o = ST.o, p = ST.p;
-  if (F.path !== o.path) Object.assign(F, { path: o.path, i: 0, t: 0, pick: {}, values: null, tokens: [], ngram: null, text: ST.tokText });
-  box.innerHTML = `<div class="film-stage" tabindex="0" aria-label="Architecture film. Left and right arrows change the step, space plays or pauses."><canvas role="img"></canvas>
+  if (F.path !== o.path) Object.assign(F, { path: o.path, i: 0, t: 0, pick: {}, values: null,
+    tokens: [], ngram: null, text: ST.tokText, position: null, order: "tour" });
+  box.innerHTML = `<div class="card film-setup">
+      <div class="row"><input id="fmText" class="grow" maxlength="300" aria-label="Text the film follows" value="${esc(F.text ?? ST.tokText)}"><button id="fmUse">Tokenize</button>
+      ${o.engine.supported ? `<button class="primary" id="fmReal">Measure token flow</button>` : ""}</div>
+      <div id="fmTokens" class="row film-tokens" aria-label="Choose an input token"></div>
+      <div class="row"><label class="row">Walkthrough <select id="fmOrder"><option value="tour">One layer of each type</option><option value="execution">Every layer in order</option></select></label>
+        <label class="row">Jump to <select id="fmLayer" aria-label="Jump to a layer and pass"><option value="">Layer visit…</option></select></label></div>
+      <p class="small muted" id="fmNote" aria-live="polite"></p>
+    </div>
+    <div class="film-stage" tabindex="0" aria-label="Architecture film. Left and right arrows change the step, space plays or pauses."><canvas role="img"></canvas>
       <div class="film-head"><span id="fmWhere"></span><h2 id="fmTitle"></h2></div>
       <div class="film-cap" aria-live="polite"><p id="fmSay"></p></div>
       <div class="film-ctl"><button id="fmPrev" aria-label="Previous step">‹</button><button id="fmPlay" aria-label="Pause">❚❚</button><button id="fmNext" aria-label="Next step">›</button>
-        <div id="fmBar"></div><select id="fmSpeed" aria-label="Speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div></div>
-    <div class="card" id="fmMath"></div>
-    <div class="card"><h2>What the film is run on</h2><div class="row"><input id="fmText" class="grow" aria-label="Text the film follows" value="${esc(F.text ?? ST.tokText)}"><button id="fmUse">Use this text</button>
-      ${o.engine.supported ? `<button class="primary" id="fmReal">Run the model for real numbers</button>` : ""}</div><p class="small muted" id="fmNote" style="margin:8px 0 0"></p></div>`;
+        <input id="fmSeek" type="range" min="0" value="0" aria-label="Walkthrough step"><select id="fmSpeed" aria-label="Speed"><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option></select></div></div>
+    <div class="card" id="fmMath"></div>`;
   const $f = id => box.querySelector("#" + id), stage = box.querySelector(".film-stage"), canvas = box.querySelector("canvas"), film = new Film(canvas);
   const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) { F.playing = false; }
-  let steps = buildSteps(o, p), last = performance.now(), dirty = true, view = null, drag = null, facts = {};
+  let steps = buildSteps(o, p), last = performance.now(), dirty = true, view = null, drag = null, facts = {}, request = 0;
+  const visits = p.visits ?? [];
+  const loopPasses = Math.max(1, ...visits.map(v => v.pass));
+  $f("fmOrder").value = F.order;
+  $f("fmSpeed").value = String(F.speed);
+  $f("fmLayer").insertAdjacentHTML("beforeend", visits.map((v, i) =>
+    `<option value="${i}">Layer ${v.layer}${loopPasses > 1 ? ` · pass ${v.pass}` : ""}</option>`).join(""));
+  $f("fmLayer").disabled = !visits.length;
   F.i = Math.min(F.i, steps.length - 1);
+  const position = () => clamp(F.position ?? F.tokens.length - 1, 0, Math.max(F.tokens.length - 1, 0));
   const note = () => {
     const real = F.values;
-    $f("fmNote").textContent = real ? `Attention weights, chosen experts, neurons and next tokens come from running the model on “${real.text}” (${real.seconds}s). The bar heights of vectors are drawn for illustration.`
-      : o.engine.supported ? "Tokens and ids are real. Other numbers in the drawing are illustrations until you run the model." : "Tokens, ids, sizes and tensor names are real. This app can't run this architecture, so other numbers in the drawing are illustrations.";
+    $f("fmNote").textContent = real
+      ? `Measured ${real.tokens.length} input tokens locally in ${real.seconds}s. Select a token to see the state after it enters each layer. Scene layouts and unlabeled vector bars illustrate the operations.`
+      : "The storyboard uses the GGUF’s layer metadata and tensors. Measures are illustrative until a local model pass is available.";
   };
   const dur = s => (4.6 + s.op.say.split(" ").length * .14) / 1;
   const factsFor = li => facts[li] ||= layerFacts(o, p, li);
   function data(s) {
-    const li = s.layer ?? p.types[0].layers[0], real = F.values && F.values.layers[li];
-    return { o, op: s.op, step: s.n || 0, layer: factsFor(li), real: real ? { ...real, embedding: F.values.embedding } : F.values ? { embedding: F.values.embedding } : null, realTop: F.values && F.values.top, tokens: F.tokens.length ? F.tokens : [{ text: "…", id: 0 }], ngram: F.ngram, color: layerColor };
+    const li = s.layer ?? p.types[0]?.layers[0] ?? 0;
+    const pos = position(), measured = F.values?.positions?.[pos];
+    return { o, op: s.op, step: s.n || 0, layer: factsFor(li), position: pos, visits, loopPasses,
+      real: measured?.layers[`${li}:${s.pass ?? 1}`], realTop: measured?.top, embedding: F.values?.embedding[pos],
+      tokens: F.tokens.length ? F.tokens.slice(0, pos + 1) : [{ text: "…", id: null }],
+      ngram: F.ngram?.[pos] ? [F.ngram[pos]] : null, color: layerColor };
   }
   function tower(s) {
     const n = o.layers.length, H = 6, h = H / n;
@@ -383,68 +431,135 @@ STUDY_TABS.splice(1, 0, { id: "film", label: "Film", show(box) {
     const s = steps[F.i], wide = film.W >= 620, kind = KIND_COLOR[s.op.kind];
     film.theme(dark(), kind ? cssColor(kind) : cssColor("attn"));
     film.begin(F.t);
-    const scene = SCENES[s.op.kind] || SCENES.add;
+    const scene = SCENES[s.op.kind] || SCENES.stored;
     let v = scene(film, F.t, data(s)).slice();
     if (s.layer != null && wide) { tower(s); v[0] = Math.min(v[0], -10.6); v[1] = Math.min(v[1], -1.8); v[4] = Math.max(v[4], 5.8); }
     view = view ? view.map((a, i) => a + (v[i] - a) * Math.min(1, dt * 5)) : v;
     film.camera(view, [12, 66, film.W - 24, film.H - 66 - 128], Math.sin(performance.now() / 2900) * .04 * (F.playing ? 1 : 0));
     film.render();
-    const b = $f("fmBar").children[F.i]; if (b) b.style.setProperty("--p", clamp(F.t / dur(s)));
   }
   function show(i, keepTime) {
     F.i = clamp(i, 0, steps.length - 1); if (!keepTime) F.t = 0; view = null; dirty = true;
-    const s = steps[F.i];
-    $f("fmWhere").textContent = `${o.name} · step ${F.i + 1} of ${steps.length}` + (s.layer != null ? ` · layer ${s.layer} (${s.type.label})` : "");
+    const s = steps[F.i], d = data(s);
+    const layer = s.layer != null ? ` · layer ${s.layer} · pass ${s.pass}` : "";
+    const token = F.tokens[d.position];
+    $f("fmWhere").textContent = `Step ${F.i + 1} of ${steps.length}${layer}` + (token ? ` · token ${d.position + 1} (ID ${token.id})` : "");
     $f("fmTitle").textContent = s.op.title; $f("fmSay").textContent = s.op.say;
     canvas.setAttribute("aria-label", s.op.title + ": " + s.op.say);
-    [...$f("fmBar").children].forEach((b, j) => { b.style.setProperty("--p", j < F.i ? 1 : 0); b.setAttribute("aria-current", j === F.i ? "step" : "false"); });
-    $f("fmMath").innerHTML = `<h2>The maths of this step${s.op.status !== "checked" ? ` <span class="badge warn">${s.op.status === "source" ? "from llama.cpp source, not run here" : "read from tensor names, not verified"}</span>` : ""}</h2>
-      <div class="st-math">${s.op.math.map(esc).join("\n")}</div>
-      ${s.op.tensors.length ? `<div class="st-scroll"><table class="t"><thead><tr><th>In the formula</th><th>Tensor in the file</th><th>Shape</th><th>Stored as</th></tr></thead><tbody>${s.op.tensors.map(t => `<tr><td class="mono">${esc(t.part)}</td><td class="mono">${esc(t.name)}</td><td class="mono">${stDims(t.shape)}</td><td class="mono">${esc(t.type)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+    $f("fmSeek").max = steps.length - 1;
+    $f("fmSeek").value = F.i;
+    $f("fmSeek").setAttribute("aria-valuetext", s.op.title);
+    const badge = { source: "Published architecture", names: "Inferred from GGUF", metadata: "GGUF metadata" }[s.op.status];
+    $f("fmMath").innerHTML = `<h2>Operation and stored weights${badge ? ` <span class="badge">${badge}</span>` : ""}</h2>
+      ${s.op.math.length ? `<div class="st-math">${s.op.math.map(esc).join("\n")}</div>` : ""}
+      ${readings(s.op.kind, d)}
+      ${s.op.tensors.length ? `<div class="st-scroll"><table class="t"><thead><tr><th>In the formula</th><th>Tensor in the file</th><th>Shape</th><th>Stored as</th><th>File location</th></tr></thead><tbody>${s.op.tensors.map((t, j) => `<tr><td class="mono">${esc(t.part)}</td><td><button class="sm mono" data-fm-tensor="${j}">${esc(t.name)}</button></td><td class="mono">${stDims(t.shape)}</td><td class="mono">${esc(t.type)}</td><td class="small muted">${esc(t.shard)}<br>Byte ${num(t.offset)} · ${fmtBytes(t.bytes)}</td></tr>`).join("")}</tbody></table></div><div class="fm-tensor-values"></div>` : ""}`;
+    const details = $f("fmMath"), values = details.querySelector(".fm-tensor-values");
+    details.querySelectorAll("[data-fm-tensor]").forEach(button => {
+      button.onclick = async () => {
+        const ref = s.op.tensors[Number(button.dataset.fmTensor)];
+        const from = ref.name === "token_embd.weight" && token ? token.id : 0;
+        try {
+          values.textContent = "Reading tensor values…";
+          const r = await stPost("/api/study/tensor", { path: o.path, name: ref.name, row: from });
+          values.innerHTML = `<p class="small muted">${esc(r.name)} · decoded values starting at row ${num(r.row)}</p>
+            <div class="st-scroll"><table class="st-values">${r.values.map((row, j) => `<tr><th>${num(r.row + j)}</th>${row.map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</table></div>`;
+        } catch (e) { values.textContent = e.message; }
+      };
+    });
+  }
+  function readings(kind, d) {
+    const real = d.real;
+    if ((kind === "final" || kind === "sample") && d.realTop) {
+      return `<p class="small">Next-token candidates after this prefix</p><div class="row film-tokens">
+        ${d.realTop.map(([word, prob, id]) => `<span class="badge"><code>${esc(vis(word))}</code> · ID ${id} · ${(100 * prob).toFixed(2)}%</span>`).join("")}</div>`;
+    }
+    if (kind === "ngram" && d.ngram) {
+      return `<p class="small">GGUF n-gram rows for this token</p><p class="mono small">${d.ngram[0].rows.map(num).join(" · ")}</p>`;
+    }
+    if (!real) return "";
+    const readings = Object.entries(real.norms ?? {}).map(([k, v]) => `${k} ${num(v)}`);
+    if ((kind === "router" || kind === "experts") && real.experts) {
+      readings.push(...real.experts.ids.map((id, j) => `Expert ${id} × ${real.experts.weights[j]}`));
+    }
+    if (kind === "attend" && real.attention) {
+      readings.push(...real.attention.filter(([, a]) => a > 0).sort((a, b) => b[1] - a[1]).slice(0, 5)
+        .map(([i, a]) => `Token ${i + 1} ${vis(d.tokens[i].text)} · ${(100 * a).toFixed(2)}%`));
+    }
+    if (kind === "mlp" && real.neurons) readings.push(...real.neurons.slice(0, 6).map(([id, v]) => `Neuron ${id} · ${v}`));
+    return readings.length ? `<div class="row film-tokens">${readings.map(v => `<span class="badge">${esc(v)}</span>`).join("")}</div>` : "";
   }
   function rebuild(i) {
     steps = buildSteps(o, p); facts = {};
-    $f("fmBar").innerHTML = steps.map((s, j) => `<button data-i="${j}" aria-label="Step ${j + 1}: ${esc(s.op.title)}" title="${esc(s.op.title)}"><i></i></button>`).join("");
     show(i, false);
   }
   const setPlay = v => { F.playing = v; $f("fmPlay").textContent = v ? "❚❚" : "▶"; $f("fmPlay").setAttribute("aria-label", v ? "Pause" : "Play"); if (!v && F.t < 3) F.t = 3.2; dirty = true; };
-  const pickLayer = li => { const ty = p.types.find(t => t.layers.includes(li)); if (!ty) return; F.pick[ty.key] = li; const at = buildSteps(o, p).findIndex(s => s.layer === li); rebuild(at); };
+  const pickLayer = (li, pass = 1) => {
+    const ty = p.types.find(t => t.layers.includes(li));
+    if (!ty) return;
+    F.pick[ty.key] = { layer: li, pass };
+    const at = buildSteps(o, p).findIndex(s => s.layer === li && s.pass === pass);
+    rebuild(at < 0 ? 0 : at);
+  };
+
+  function tokenButtons() {
+    const el = $f("fmTokens");
+    el.innerHTML = F.tokens.map((v, i) => `<button class="sm mono" data-pos="${i}" aria-pressed="${i === position()}" title="Token ${i + 1} · ID ${v.id}">${esc(vis(v.text) || "∅")} <small>${v.id}</small></button>`).join("");
+    el.querySelectorAll("button").forEach(b => b.onclick = () => {
+      F.position = Number(b.dataset.pos);
+      el.querySelectorAll("button").forEach(button => button.setAttribute("aria-pressed", button === b));
+      show(F.i, true);
+    });
+  }
 
   async function tokens() {
+    const pending = ++request;
     const text = F.text ?? ST.tokText;
     try {
-      const r = await stPost("/api/study/tokenize", { text });
+      const r = await stPost("/api/study/film/input", { path: o.path, text });
+      if (!box.isConnected || pending !== request) return;
       F.tokens = r.tokens;
-      if (o.has_ngram && o.architecture === "qwen4exp") {
-        const g = await stPost("/api/study/ngram", { text });
-        F.ngram = g.tokens.slice(-6).map(x => ({ rows: x.rows, words: x.groups[x.groups.length - 1].words }));
-      }
-    } catch (e) { toast(e.message, true); }
+      F.ngram = r.ngram;
+      tokenButtons();
+      show(F.i, true);
+    } catch (e) { if (box.isConnected && pending === request) $f("fmNote").textContent = e.message; }
     dirty = true;
   }
   $f("fmPrev").onclick = () => show(F.i - 1); $f("fmNext").onclick = () => show(F.i + 1);
   $f("fmPlay").onclick = () => { if (!F.playing && F.i === steps.length - 1) show(0); setPlay(!F.playing); };
   $f("fmSpeed").onchange = e => F.speed = +e.target.value;
-  $f("fmBar").onclick = e => { const b = e.target.closest("button"); if (b) show(+b.dataset.i); };
-  $f("fmUse").onclick = () => { F.text = $f("fmText").value; F.values = null; note(); tokens(); show(0); };
+  $f("fmSeek").oninput = e => show(Number(e.target.value));
+  $f("fmOrder").onchange = e => { F.order = e.target.value; rebuild(0); };
+  $f("fmLayer").onchange = e => {
+    if (e.target.value === "") return;
+    const v = visits[Number(e.target.value)];
+    pickLayer(v.layer, v.pass);
+    e.target.value = "";
+  };
+  $f("fmUse").onclick = () => {
+    Object.assign(F, { text: $f("fmText").value, values: null, ngram: null, tokens: [], position: null });
+    note(); tokenButtons(); tokens(); show(0);
+  };
   if ($f("fmReal")) $f("fmReal").onclick = async () => {
-    F.text = $f("fmText").value;
+    const text = $f("fmText").value, pending = ++request;
     const path = o.path;
     try {
-      const r = await runTask("Running the model on your text…", "/api/study/film", { path, text: F.text });
-      if (ST.path !== path || !box.isConnected) return;
-      F.values = r; F.tokens = r.tokens; note(); show(F.i);
+      const r = await runTask("Running the model on your text…", "/api/study/film", { path, text });
+      if (ST.path !== path || !box.isConnected || pending !== request) return;
+      Object.assign(F, { values: r, tokens: r.tokens, text, ngram: r.ngram, position: null });
+      note(); tokenButtons(); show(F.i);
     } catch (e) { toast(e.message, true); }
   };
-  stage.onkeydown = e => { if (e.target.tagName === "SELECT") return; if (e.key === "ArrowRight") show(F.i + 1); else if (e.key === "ArrowLeft") show(F.i - 1); else if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); $f("fmPlay").click(); } };
+  stage.onkeydown = e => { if (/^(INPUT|SELECT)$/.test(e.target.tagName)) return; if (e.key === "ArrowRight") show(F.i + 1); else if (e.key === "ArrowLeft") show(F.i - 1); else if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); $f("fmPlay").click(); } };
   canvas.onpointerdown = e => { drag = [e.clientX, e.clientY, film.dy, film.dp, false]; canvas.setPointerCapture(e.pointerId); };
   canvas.onpointermove = e => { if (!drag) return; if (Math.abs(e.clientX - drag[0]) + Math.abs(e.clientY - drag[1]) > 4) drag[4] = true; film.dy = clamp(drag[2] - (e.clientX - drag[0]) * .006, -1.7, .8); film.dp = clamp(drag[3] + (e.clientY - drag[1]) * .004, -.35, .7); dirty = true; };
   canvas.onpointerup = e => { if (drag && !drag[4]) { const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top; const hit = [...film.hits].reverse().find(h => x >= h[0] && x <= h[1] && y >= h[2] && y <= h[3]); if (hit) pickLayer(hit[4]); } drag = null; };
   canvas.onpointercancel = () => drag = null;
   const fit = () => { const r = stage.getBoundingClientRect(); if (!r.width) return; film.size(r.width, r.height, Math.min(2, devicePixelRatio || 1)); view = null; dirty = true; };
-  new ResizeObserver(fit).observe(stage);
+  const observer = new ResizeObserver(fit);
+  observer.observe(stage);
   function tick(now) {
-    if (!canvas.isConnected) return;                    // another tab: the loop ends
+    if (!canvas.isConnected) { observer.disconnect(); return; }
     requestAnimationFrame(tick);
     const dt = Math.min(.05, (now - last) / 1000 || 0); last = now;
     if (!film.W || (!F.playing && !dirty && !drag)) return;
@@ -452,7 +567,9 @@ STUDY_TABS.splice(1, 0, { id: "film", label: "Film", show(box) {
     dirty = false; frame(dt);
     if (F.playing && F.t >= dur(steps[F.i])) { if (F.i < steps.length - 1) show(F.i + 1); else setPlay(false); }
   }
-  note(); fit(); rebuild(F.i); setPlay(F.playing); tokens(); requestAnimationFrame(tick);
+  note(); fit(); rebuild(F.i); setPlay(F.playing); tokenButtons();
+  if (!F.values) tokens();
+  requestAnimationFrame(tick);
   F.seek = (i, t) => { setPlay(false); show(i); F.t = t; view = null; fit(); frame(0); return steps.map(s => s.op.kind); };
 } });
 })();

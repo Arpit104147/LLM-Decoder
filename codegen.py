@@ -11,6 +11,7 @@ The score says how closely that program agrees with llama.cpp on the real file: 
 token, and how far apart their probabilities are.
 """
 import ast
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -33,6 +35,8 @@ INTERNAL = ("trace_core", "gguf_core", "inspect_core", "gguf_compat")
 
 PASS_AGREEMENT = 95.0          # % of positions where both pick the same next token
 PASS_DIFFERENCE = 0.02         # average probability difference over llama.cpp's 10 likeliest tokens
+MIN_PROBABILITY_COVERAGE = 0.95
+AUDIT_VERSION = 3
 
 
 # ---------------------------------------------------------------- copying code out of the app's source
@@ -81,6 +85,8 @@ def _cleaned(source, first, node):
     """Source lines first..end of node without the recording statements."""
     drop, keep_pass = set(), {}
     for parent in ast.walk(node):
+        if isinstance(parent, ast.stmt) and parent.lineno in drop:
+            continue
         for field in ("body", "orelse", "finalbody"):
             body = getattr(parent, field, None)
             if not isinstance(body, list) or not body or not isinstance(body[0], ast.stmt):
@@ -286,20 +292,25 @@ def model_card(path):
         ops(ty["ops"], ty["layers"][0])
     L += ["", "AFTER THE LAYERS"]
     ops(p["post"], None)
-    return "\n".join(("# " + x).rstrip() for x in L)
+    # File-supplied strings can contain line breaks. Every physical line in
+    # the header must remain a comment before the benchmark imports the file.
+    return "\n".join(("# " + line).rstrip() for x in L for line in (str(x).splitlines() or [""]))
 
 
 # ---------------------------------------------------------------- the program
 
 RUNNER = '''# ============================================================== running it
 
-def load(path, cache_gb=None):
+def load(path, cache_gb=None, cpu_dot=True):
     """Model and tokenizer from the GGUF file. Weights stay in the file and are unpacked when a layer needs them."""
     reader = open_gguf(Path(path))[0]
     meta = {k: json_safe(v) for k, v in read_metadata(reader).items()}
     tensors = {t.name: t for t in reader.tensors}
-    budget = int(cache_gb * 1e9) if cache_gb else None
-    weights = LazyWeights(tensors, list(tensors), {n: _natural_shape(t) for n, t in tensors.items()}, budget=budget)
+    if meta.get("general.architecture") != MODEL_ARCH or meta.get("tokenizer.ggml.model") != TOKENIZER_KIND:
+        raise ValueError(f"This program expects {MODEL_ARCH} with tokenizer {TOKENIZER_KIND}")
+    budget = int(cache_gb * 1e9) if cache_gb is not None else None
+    weights = LazyWeights(tensors, list(tensors), {n: _natural_shape(t) for n, t in tensors.items()},
+                          budget=budget, cpu_dot=cpu_dot)
     weights._reader = reader
     _check_weight_scales(weights)
     return MODEL_CLASS(weights, meta, meta["general.architecture"]), TOKENIZER_CLASS(meta), meta
@@ -323,23 +334,25 @@ def main():
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--chat", action="store_true", help="wrap the prompt in the model's chat template")
     p.add_argument("--cache-gb", type=float, help="memory for unpacked weights (default: 45%% of RAM)")
+    p.add_argument("--float-inputs", action="store_true", help="skip CPU quantized-dot input rounding")
     a = p.parse_args()
-    model, tok, meta = load(a.model, a.cache_gb)
+    if a.tokens < 0 or (a.cache_gb is not None and a.cache_gb < 0):
+        p.error("--tokens and --cache-gb must be non-negative")
+    model, tok, meta = load(a.model, a.cache_gb, cpu_dot=not a.float_inputs)
     text = render_chat(meta, [{"role": "user", "content": a.prompt}]) if a.chat else a.prompt
     ids = prompt_ids(tok, text)
+    if not ids:
+        p.error("this prompt produced no tokens")
     rng, st, new = np.random.default_rng(0), State(model.n_layer), []
     scores = forward(model, ids, st)[-1]
-    shown = ""
-    for _ in range(a.tokens):
+    for i in range(a.tokens):
         y = _sample(scores, a.temperature, 0.95, 40, rng)
         if tok.is_stop(y):
             break
         new.append(y)
-        full = tok.decode(new)
-        print(full[len(shown):], end="", flush=True)
-        shown = full
-        scores = forward(model, [y], st)[-1]
-    print()
+        if i + 1 < a.tokens:
+            scores = forward(model, [y], st)[-1]
+    print(tok.decode(new))
 
 
 if __name__ == "__main__":
@@ -356,16 +369,7 @@ def supported(path):
     """Can code be generated for this file? {supported, reason}"""
     m = sc.open_model(path)
     s = sc.engine_support(m)
-    if s["supported"]:
-        names = list(m["tensors"])
-        shapes = tc.LazyWeights({}, names, {n: tc._unpadded(m["tensors"][n]["shape"]) for n in names}, budget=0)
-        try:
-            tc._check_weight_scales(shapes)                  # shapes only: nothing is read from the file
-        except ValueError as e:
-            return {"supported": False, "reason": str(e)}
-        return s
-    return {"supported": False, "reason": s["reason"] + " There is no checked maths to write the program from, and "
-                                                        "the GGUF file alone doesn't contain it."}
+    return s
 
 
 def generate(path):
@@ -403,13 +407,95 @@ def generate(path):
         "# ============================================================== 1. reading the GGUF file\n\n" + reading,
         "# ============================================================== 2. tokenizer\n\n" + tokenizer,
         "# ============================================================== 3. the model's maths\n\n" + engine,
-        f"MODEL_CLASS = {cls.__name__}\nTOKENIZER_CLASS = {tok_cls.__name__}",
+        f"MODEL_CLASS = {cls.__name__}\nTOKENIZER_CLASS = {tok_cls.__name__}\n"
+        f"MODEL_ARCH = {meta['general.architecture']!r}\nTOKENIZER_KIND = {meta['tokenizer.ggml.model']!r}",
         runner,
     ])
     for alias in ("core", "ic"):                                  # everything lives in this one file now
         code = _drop_prefix(code, alias)
     compile(code, "model.py", "exec")
     return code
+
+
+def generate_native(path):
+    """Emit a local llama.cpp runner for files outside the NumPy registry."""
+    m = sc.open_model(path)
+    header = ["# Native llama.cpp runner. The original GGUF is required.",
+              "# The model operations are implemented by the installed llama.cpp executable.",
+              "# Usage: python model.py /path/to/model.gguf 'A prompt' --server /path/to/llama-server",
+              f"# Architecture: {m['meta']['general.architecture']!r}",
+              "# Tensor inventory (GGUF name, shape, format, shard, byte offset)"]
+    for t in m["tensors"].values():
+        # A file can contain line breaks in a tensor name. repr keeps the inventory inside the comment.
+        header.append(f"# {t['name']!r}  {t['shape']}  {t['type']}  {t['shard']!r}  {t['offset']}")
+    code = "\n".join(header) + "\n\n" + NATIVE_RUNNER
+    compile(code, "model.py", "exec")
+    return code
+
+
+NATIVE_RUNNER = '''import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+
+def main():
+    p = argparse.ArgumentParser(description="Run a GGUF using a local llama.cpp installation.")
+    p.add_argument("model")
+    p.add_argument("prompt")
+    p.add_argument("--server", default=os.environ.get("LLAMA_SERVER") or shutil.which("llama-server"))
+    p.add_argument("-n", "--tokens", default=32, type=int)
+    p.add_argument("--context", default=2048, type=int)
+    a = p.parse_args()
+    if not a.server:
+        p.error("set LLAMA_SERVER or pass --server with the path to llama-server")
+    model = Path(a.model).expanduser().resolve()
+    match = re.fullmatch(r"(.+)-[0-9]{5}-of-([0-9]{5})[.]gguf", model.name, re.IGNORECASE)
+    if match:
+        model = model.with_name(f"{match[1]}-00001-of-{match[2]}.gguf")
+    if not model.is_file() or not 0 < a.tokens < a.context:
+        p.error("select a readable GGUF and a positive reply length smaller than the context")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    root = f"http://127.0.0.1:{port}"
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen([a.server, "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
+                                 "-c", str(a.context), "-ngl", "0", "--no-warmup", "-np", "1"],
+                                stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    with urllib.request.urlopen(root + "/health", timeout=1):
+                        break
+                except OSError:
+                    time.sleep(0.25)
+            else:
+                log.seek(0)
+                detail = log.read().decode(errors="replace")[-1600:]
+                p.exit(1, "llama.cpp could not load this GGUF.\\n" + detail + "\\n")
+            payload = {"prompt": a.prompt, "temperature": 0, "n_predict": a.tokens}
+            req = urllib.request.Request(root + "/completion", json.dumps(payload).encode(),
+                                         {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=1800) as reply:
+                print(json.load(reply)["content"])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+if __name__ == "__main__":
+    main()
+'''
 
 
 def _drop_prefix(code, alias):
@@ -425,155 +511,257 @@ def _drop_prefix(code, alias):
 
 # ---------------------------------------------------------------- the score against llama.cpp
 
-# runs the generated file by itself (python -I: the app's folder is not importable) and reports its numbers
+# Runs in a clean interpreter so the emitted file cannot find the app's modules.
 CHECK = '''
 import importlib.util, json, sys
 import numpy as np
 spec = importlib.util.spec_from_file_location("model", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-job = json.load(open(sys.argv[3]))
-model, tok, meta = m.load(sys.argv[2])
+with open(sys.argv[3], encoding="utf-8") as f:
+    job = json.load(f)
+model, tok, meta = m.load(sys.argv[2], job["cache_gb"], cpu_dot=job["cpu_dot"])
 out = []
 for k, case in enumerate(job["cases"]):
     print(f"STEP {k + 1}/{len(job['cases'])}", flush=True)
     st = m.State(model.n_layer)
-    ids = case["prompt"] + case["tokens"][:-1]
-    scores = m.forward(model, ids, st)[len(case["prompt"]) - 1:]
     rows = []
-    for row, top in zip(scores, case["top"]):
-        z = row.astype(np.float64) - row.max()
-        lp = z - np.log(np.exp(z).sum())
-        rows.append({"pick": int(np.argmax(row)), "p": [float(np.exp(lp[i])) for i, _ in top]})
-    out.append({"rows": rows, "tokenized": tok.encode(case["text"])})
-json.dump(out, open(sys.argv[4], "w"))
+    for j, top in enumerate(case["top"]):
+        # Feed the same prefix to both implementations. One error must not
+        # change the input to all later comparisons.
+        ids = [case["tokens"][j - 1]] if j else case["prompt"]
+        row = m.forward(model, ids, st)[-1].astype(np.float64)
+        if np.isnan(row).any() or np.isposinf(row).any() or not np.isfinite(row).any():
+            raise ValueError(f"Invalid logits in prompt {k + 1} at prediction {j + 1}")
+        z = row - row.max()
+        p = np.exp(z)
+        p /= p.sum()
+        pick = int(np.argmax(row))
+        rows.append({"pick": pick, "p_pick": float(p[pick]), "p": [float(p[i]) for i, _ in top]})
+    out.append({"rows": rows, "tokenized": m.prompt_ids(tok, case["text"])})
+with open(sys.argv[4], "w", encoding="utf-8") as f:
+    json.dump(out, f, allow_nan=False)
 '''
 
-PROMPTS = ["The capital of France is", "def fibonacci(n):\n    ", "Once upon a time, there was a",
-           "Water boils at a temperature of"]
+PROMPTS = [
+    "The capital of France is",
+    "def fibonacci(n):\n    ",
+    "Water boils at a temperature of",
+    "2, 4, 8, 16, 32,",
+    "Once upon a time, there was a",
+    "中文里，水的化学式是",
+    "भारत की राजधानी है",
+    "A café sells 17 cakes in the morning and 8 after lunch. The total is",
+]
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise tc.Stopped("Stopped")
+
+
+def _watch_process(process, cancel):
+    """A stop request must interrupt a blocked HTTP or stdout read."""
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.1):
+            if cancel.is_set():
+                if process.poll() is None:
+                    process.kill()
+                return
+
+    if cancel is not None:
+        threading.Thread(target=watch, daemon=True).start()
+    return done
 
 
 class _Server:
-    """llama.cpp on the CPU with full-precision caches, so that differences come from the program, not from llama."""
+    """The local CPU graph with Float32 KV cache and standard weight layouts."""
 
     def __init__(self, model, ctx, cancel=None, server=None):
         self.port = _free_port()
         self.log = tempfile.TemporaryFile()
+        self.cancel = cancel
         exe = str(server or ic.find_llama_server())
-        self.p = subprocess.Popen(
-            [exe, "-m", str(model), "--host", "127.0.0.1", "--port", str(self.port), "-c", str(ctx), "-ngl", "0",
-             "--device", "none", "--no-op-offload", "-ctk", "f32", "-ctv", "f32", "-fa", "off", "--no-warmup", "-np", "1"],
-            stdout=subprocess.DEVNULL, stderr=self.log, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        start = time.time()
-        while time.time() - start < 600:
-            if cancel is not None and cancel.is_set():
-                break
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1)
-                return
-            except Exception:
-                if self.p.poll() is not None:
-                    break
-                time.sleep(0.3)
-        self.log.seek(0)
-        msg = self.log.read().decode(errors="replace")
-        self.close()
-        if cancel is not None and cancel.is_set():
-            raise tc.Stopped("Stopped")
-        lines = [x for x in msg.splitlines() if "error" in x.lower() or "failed" in x.lower() or "unknown" in x.lower()]
-        raise RuntimeError("llama.cpp couldn't load this model:\n" + "\n".join(lines)[-800:])
+        try:
+            self.p = subprocess.Popen(
+                [exe, "-m", str(model), "--host", "127.0.0.1", "--port", str(self.port), "-c", str(ctx),
+                 "-ngl", "0", "--device", "none", "--no-op-offload", "--no-repack", "-ctk", "f32", "-ctv", "f32",
+                 "-fa", "off", "--no-warmup", "-np", "1", "-t", str(min(4, os.cpu_count() or 1))],
+                stdout=subprocess.DEVNULL, stderr=self.log, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except BaseException:
+            self.log.close()
+            raise
+        self.done = _watch_process(self.p, cancel)
+        deadline = time.monotonic() + 600
+        try:
+            while time.monotonic() < deadline:
+                _check_cancel(cancel)
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1):
+                        return
+                except OSError:
+                    if self.p.poll() is not None:
+                        break
+                    time.sleep(0.25)
+            _check_cancel(cancel)
+            self.log.seek(0)
+            lines = self.log.read().decode(errors="replace").splitlines()[-16:]
+            raise RuntimeError("llama.cpp couldn't load this model:\n" + "\n".join(lines)[-1800:])
+        except BaseException:
+            self.close()
+            raise
 
     def post(self, where, data):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{where}", json.dumps(data).encode(),
                                      {"Content-Type": "application/json"})
-        return json.loads(urllib.request.urlopen(req, timeout=1800).read())
+        try:
+            with urllib.request.urlopen(req, timeout=1800) as response:
+                return json.load(response)
+        except (OSError, EOFError) as e:
+            _check_cancel(self.cancel)
+            if isinstance(e, urllib.error.HTTPError):
+                raise RuntimeError(f"llama.cpp returned HTTP {e.code}: {e.read(1200).decode(errors='replace')}") from e
+            raise
 
     def close(self):
-        self.p.kill()
+        self.done.set()
+        if self.p.poll() is None:
+            self.p.kill()
         self.p.wait()
         self.log.close()
 
 
-def score(path, code, log=lambda m: None, cancel=None, prompts=None, n_new=None, server=None):
-    """Runs llama.cpp and the generated program on the same prompts and compares every next-token prediction."""
+def benchmark_stamp(path, code):
+    """Identify the exact input and emitted program a badge describes."""
+    m = sc.open_model(path)
+    return {"version": AUDIT_VERSION, "files": [list(part) for part in m["stamp"]],
+            "code_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest()}
+
+
+def _reference_probabilities(probs, tokens):
+    """Map the server's sparse probability records to unambiguous token positions."""
+    # A separate EOS record can follow the returned continuation. If all
+    # preceding records line up we can read them directly.
+    if len(probs) >= len(tokens) and all(p.get("id") == token for p, token in zip(probs, tokens)):
+        probs = probs[:len(tokens)]
+        first = last = list(range(len(tokens)))
+    else:
+        def positions(ids, order):
+            out = []
+            for token in ids:
+                for i in order:
+                    if tokens[i] == token:
+                        out.append(i)
+                        break
+                else:
+                    return []
+            return out
+
+        ids = [p.get("id") for p in probs]
+        first = positions(ids, iter(range(len(tokens))))
+        last = positions(reversed(ids), iter(reversed(range(len(tokens)))))[::-1]
+    aligned = [[] for _ in tokens]
+    for a, b, p in zip(first, last, probs):
+        if a == b:
+            aligned[a] = [(int(t["id"]), math.exp(float(t["logprob"]))) for t in p.get("top_logprobs", [])
+                          if t.get("logprob") is not None]
+    return aligned
+
+
+def score(path, code, log=lambda m: None, cancel=None, prompts=None, n_new=None, server=None, *,
+          cache_gb=None, cpu_dot=True):
+    """Compare independent tokenizers and next-token distributions on the reference continuation."""
     m = sc.open_model(path)
     size = sum(s for _p, _t, s in m["stamp"])
-    prompts = prompts or (PROMPTS[:2] if size > 4e9 else PROMPTS)
-    n_new = n_new or (6 if size > 4e9 else 16)
+    prompts = (PROMPTS[:4] if size > 4e9 else PROMPTS) if prompts is None else list(prompts)
+    n_new = (8 if size > 4e9 else 12) if n_new is None else int(n_new)
+    if not prompts or not 1 <= n_new <= 512:
+        raise ValueError("Provide at least one prompt and a prediction limit from 1 to 512")
+    exe = server or ic.find_llama_server()
     tok = sc.get_tokenizer(m)
-    cases = [{"text": t, "prompt": [int(i) for i in tc.prompt_ids(tok, t)]} for t in prompts]
     log("Starting llama.cpp for the reference answers…")
-    srv = _Server(m["path"], 1024, cancel, server)
+    srv = _Server(m["path"], 1024, cancel, exe)
+    cases = []
     try:
-        for i, c in enumerate(cases):
-            if cancel is not None and cancel.is_set():
-                raise tc.Stopped("Stopped")
-            log(f"llama.cpp: prompt {i + 1}/{len(cases)}…")
-            c["llama_tokens"] = [t["id"] if isinstance(t, dict) else t for t in
-                                 srv.post("/tokenize", {"content": c["text"], "add_special": False,
-                                                        "parse_special": True})["tokens"]]
-            r = srv.post("/completion", {"prompt": c["prompt"], "n_predict": n_new, "temperature": 0, "top_k": 1,
+        for i, prompt in enumerate(prompts):
+            _check_cancel(cancel)
+            log(f"llama.cpp: prompt {i + 1}/{len(prompts)}…")
+            tokens = srv.post("/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
+            ids = [int(t["id"] if isinstance(t, dict) else t) for t in tokens]
+            if not ids or len(ids) + n_new >= 1024:
+                raise ValueError(f"Prompt {i + 1} needs at least one token and must fit with its continuation in 1024 tokens")
+            r = srv.post("/completion", {"prompt": ids, "n_predict": n_new, "temperature": 0, "top_k": 1,
                                          "samplers": ["top_k"], "n_probs": 10, "cache_prompt": False,
-                                         "return_tokens": True})
-            probs = r.get("completion_probabilities") or []
-            tokens = r.get("tokens") or []
-            n = min(len(probs), len(tokens))
-            c["tokens"] = tokens[:n]
-            c["top"] = [[(t["id"], math.exp(t["logprob"])) for t in probs[j].get("top_logprobs") or []] for j in range(n)]
+                                         "post_sampling_probs": False, "return_tokens": True})
+            new_ids = r.get("tokens") or []
+            candidates = _reference_probabilities(r.get("completion_probabilities") or [], new_ids)
+            cases.append({"text": prompt, "prompt": ids, "tokens": new_ids, "top": candidates})
     finally:
         srv.close()
-    cases = [c for c in cases if c["tokens"] and all(c["top"])]
-    if not cases:
-        raise RuntimeError("llama.cpp returned no probabilities to compare with")
 
-    with tempfile.TemporaryDirectory(prefix="llmdec_code_") as tmp:
-        tmp = Path(tmp)
+    with tempfile.TemporaryDirectory(prefix="llmdec_code_") as folder:
+        tmp = Path(folder)
         (tmp / "model.py").write_text(code, encoding="utf-8")
-        (tmp / "job.json").write_text(json.dumps({"cases": cases}))
-        log("Running the generated program on the same tokens…")
+        job = {"cases": cases, "cache_gb": cache_gb, "cpu_dot": cpu_dot}
+        (tmp / "job.json").write_text(json.dumps(job), encoding="utf-8")
+        _check_cancel(cancel)
+        log("Running the generated program with its token-by-token cache…")
         p = subprocess.Popen([sys.executable, "-I", "-B", "-c", CHECK, str(tmp / "model.py"), m["path"],
                               str(tmp / "job.json"), str(tmp / "out.json")],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=tmp,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        done = _watch_process(p, cancel)
         tail = []
         try:
-            for line in p.stdout:
-                tail = (tail + [line.rstrip()])[-12:]
-                if line.startswith("STEP "):
-                    log(f"Generated program: prompt {line[5:].strip()}…")
-                if cancel is not None and cancel.is_set():
-                    raise tc.Stopped("Stopped")
+            with p.stdout:
+                for line in p.stdout:
+                    tail = (tail + [line.rstrip()])[-12:]
+                    if line.startswith("STEP "):
+                        log(f"Generated program: prompt {line[5:].strip()}…")
             p.wait()
         finally:
+            done.set()
             if p.poll() is None:
                 p.kill()
                 p.wait()
+        _check_cancel(cancel)
         if p.returncode:
             raise RuntimeError("The generated program failed:\n" + "\n".join(tail))
-        mine = json.loads((tmp / "out.json").read_text())
+        mine = json.loads((tmp / "out.json").read_text(encoding="utf-8"))
 
-    n = agree = 0
-    diffs, worst, rows = [], 0.0, []
-    same_tokens = 0
-    for c, r in zip(cases, mine):
-        same_tokens += r["tokenized"] == c["llama_tokens"]
-        for top, row, chosen in zip(c["top"], r["rows"], c["tokens"]):
-            n += 1
-            agree += row["pick"] == chosen
-            d = [abs(a - b) for (_i, a), b in zip(top, row["p"])]
-            diffs.append(sum(d) / len(d))
-            worst = max(worst, max(d))
-            rows.append({"text": c["text"], "llama": tok.piece(chosen), "ours": tok.piece(row["pick"]),
-                         "same": row["pick"] == chosen, "p_llama": round(top[0][1], 4), "p_ours": round(row["p"][0], 4)})
-    agreement = 100.0 * agree / n
-    difference = sum(diffs) / len(diffs)
-    return {"positions": n, "agreement": round(agreement, 1), "difference": difference, "largest": worst,
-            "tokenizer": f"{same_tokens}/{len(cases)}",
-            "passed": agreement >= PASS_AGREEMENT and difference <= PASS_DIFFERENCE and same_tokens == len(cases),
-            "rows": rows, "llama_cpp": str(server or ic.find_llama_server())}
+    agree, same_tokens, worst = 0, 0, 0.0
+    diffs, rows = [], []
+    for c, result in zip(cases, mine, strict=True):
+        same_tokens += result["tokenized"] == c["prompt"]
+        for step, (top, row, chosen) in enumerate(zip(c["top"], result["rows"], c["tokens"], strict=True), 1):
+            same = row["pick"] == chosen
+            agree += same
+            if top:
+                d = [abs(a - b) for (_i, a), b in zip(top, row["p"], strict=True)]
+                diffs.append(sum(d) / len(d))
+                worst = max(worst, max(d))
+            rows.append({"text": c["text"], "step": step, "llama_id": chosen, "ours_id": row["pick"],
+                         "llama": tok.piece(chosen), "ours": tok.piece(row["pick"]), "same": same,
+                         "p_llama": dict(top).get(chosen), "p_ours": row["p_pick"]})
+    positions = len(rows)
+    if not positions:
+        raise RuntimeError("llama.cpp returned no continuation tokens for these prompts")
+    agreement = 100.0 * agree / positions
+    difference = sum(diffs) / len(diffs) if diffs else None
+    coverage = len(diffs) / positions
+    return {"positions": positions, "matches": agree, "agreement": round(agreement, 1),
+            "probability_positions": len(diffs), "difference": difference, "largest": worst if diffs else None,
+            "tokenizer": f"{same_tokens}/{len(cases)}", "min_agreement": PASS_AGREEMENT,
+            "min_probability_coverage": MIN_PROBABILITY_COVERAGE,
+            "passed": agreement >= PASS_AGREEMENT and coverage >= MIN_PROBABILITY_COVERAGE
+                      and difference <= PASS_DIFFERENCE and same_tokens == len(cases),
+            "rows": rows, "llama_cpp": str(exe), "mode": "incremental", "cpu_dot": cpu_dot,
+            "benchmark": benchmark_stamp(path, code)}

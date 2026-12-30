@@ -51,8 +51,36 @@ button.st-tok.on { outline: 2px solid var(--accent); }
 .film-cap p { margin: 0; font-size: 15px; line-height: 1.4; max-width: 70ch; }
 .film-ctl { position: absolute; inset: auto 12px 10px; display: flex; gap: 6px; align-items: center; }
 .film-ctl > button { width: 34px; justify-content: center; }
-#fmBar { flex: 1; display: flex; gap: 3px; min-width: 0; }
-#fmBar button { flex: 1; min-width: 0; height: 30px; padding: 0; position: relative; border: 0; background: none; }
-#fmBar i { position: absolute; inset: 13px 0; border-radius: 2px; background: var(--line2); overflow: hidden; }
-#fmBar i::after { content: ""; position: absolute; inset: 0; background: var(--text); transform-origin: left; transform: scaleX(var(--p, 0)); }
-#fmBar button[aria-current="step"] i { inset-block: 11px; }
+#fmSeek { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
+.film-setup .row, .film-tokens { flex-wrap: wrap; }
+.film-tokens { gap: 6px; margin: 8px 0; }
+.film-tokens button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -1px; }
+#fmNote { margin: 8px 0 0; }
+.fm-tensor-values { margin-top: 8px; }
+.arch-toolbar form { align-items: end; flex-wrap: wrap; }
+.arch-toolbar label { display: grid; gap: 4px; font-size: 13px; }
+.arch-toolbar label.grow { min-width: min(100%, 18rem); }
+.arch-toolbar label input { width: 100%; }
+.arch-toolbar #arch-status { margin: 8px 0 0; }
+.arch-reply { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+.arch-svg { margin-top: 10px; overflow: auto; border-radius: 12px; background: #101923; }
+.arch-svg svg { display: block; width: 100%; min-width: 680px; }
+.arch-node { cursor: pointer; outline: none; }
+.arch-node > rect:first-of-type, .arch-phase > rect { transition: fill .2s, stroke .2s; }
+.arch-node.arch-draft > rect:first-of-type { stroke-dasharray: 3 3; }
+.arch-node:hover > rect:first-of-type, .arch-node:focus-visible > rect:first-of-type,
+.arch-node.arch-selected > rect:first-of-type { stroke: #a7cdf3; stroke-width: 2; }
+.arch-node.arch-active > rect:first-of-type, .arch-phase.arch-active > rect {
+  stroke: #7effe8; fill: #244b4b; stroke-width: 2;
+}
+@media (prefers-reduced-motion: reduce) {
+  .arch-node > rect:first-of-type, .arch-phase > rect { transition: none; }
+}
+.arch-ops { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+.arch-ops span { background: var(--surface2); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+.arch-ops span:not(:first-child)::before { content: "→"; color: var(--muted); margin-right: 7px; }
+.arch-cache { margin: 0 0 10px; padding-left: 20px; }
+.st-tile-fields { align-items: end; flex-wrap: wrap; margin: 8px 0; }
+.st-tile-fields label { display: grid; gap: 3px; font-size: 12px; }
+.st-tile-fields input { width: 9rem; }
+.st-find { min-width: min(100%, 220px); }

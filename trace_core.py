@@ -739,14 +739,48 @@ def _scale_names(T, name):
     return [n for n in found if _scale_fits(shape, int(np.prod(T.shapes[n] if hasattr(T, "shapes") else T[n].shape)))]
 
 
+_Q8_DOT32 = frozenset(("Q1_0", "Q2_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
+                      "IQ4_NL", "MXFP4", "NVFP4"))
+_Q8_DOT256 = frozenset(("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ1_S", "IQ1_M",
+                       "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "TQ1_0", "TQ2_0"))
+
+
+def _cpu_dot_input(x, qtype):
+    """Recreate the rounded input of ggml's CPU dot product, retaining Float32
+    matrices for NumPy. Q8_0/Q8_1 store a half-precision scale per 32 values.
+    Q8_K stores a signed Float32 scale per 256 values.
+    """
+    if qtype in _Q8_DOT32:
+        blocks = x.reshape(*x.shape[:-1], -1, 32)
+        scale = np.max(np.abs(blocks), axis=-1, keepdims=True) / np.float32(127)
+        inv = np.divide(1, scale, out=np.zeros_like(scale), where=scale != 0)
+        result = np.rint(blocks * inv) * scale.astype(np.float16).astype(np.float32)
+    elif qtype in _Q8_DOT256:
+        blocks = x.reshape(*x.shape[:-1], -1, 256)
+        pos = np.argmax(np.abs(blocks), axis=-1, keepdims=True)
+        largest = np.take_along_axis(blocks, pos, axis=-1)
+        inv = np.divide(-127, largest, out=np.zeros_like(largest), where=largest != 0)
+        scale = np.divide(1, inv, out=np.zeros_like(inv), where=inv != 0)
+        result = np.rint(blocks * inv) * scale
+    else:
+        return x
+    return result.reshape(x.shape)
+
+
 class LazyWeights:
-    def __init__(self, ot, names, shapes, pending=None, pinned=None, budget=None):
+    def __init__(self, ot, names, shapes, pending=None, pinned=None, budget=None, cpu_dot=False):
         self.ot, self.names, self.shapes = ot, set(names), shapes
         self.pending, self.pinned = pending or {}, dict(pinned or {})
         ram = core.total_ram() or 8e9
         self.budget = budget if budget is not None else int(0.45 * ram)
         self.cache, self.used = {}, 0                 # (name, expert or None) -> array, insertion order = LRU order
         self.unpacked = 0                             # numbers unpacked so far (for speed estimates)
+        self.cpu_dot = cpu_dot
+
+    def dot_input(self, name, x):
+        if self.cpu_dot and name in self.ot:
+            return _cpu_dot_input(x, self.ot[name].tensor_type.name)
+        return x
 
     def __contains__(self, name):
         return name in self.names
@@ -1004,8 +1038,11 @@ class Model:
             return [bool(x) for x in pat] + [False] * (self.n_layer - len(pat))
         return [False] * self.n_layer
 
+    def tensor_name(self, L, part):
+        return f"blk.{L}.{part}"
+
     def w(self, L, part):
-        return self.T.get(f"blk.{L}.{part}")
+        return self.T.get(self.tensor_name(L, part))
 
     def is_attention(self, L):
         return self.w(L, "attn_q.weight") is not None or self.w(L, "attn_qkv.weight") is not None
@@ -1041,9 +1078,13 @@ class Model:
 
     def lin(self, x, L, name):
         """x @ W.T (+ bias) for blk.L.<name>.weight"""
-        y = x @ self.w(L, name + ".weight").T
+        part = name + ".weight"
+        y = self.dot_input(x, self.tensor_name(L, part)) @ self.w(L, part).T
         b = self.w(L, name + ".bias")
         return y + b if b is not None else y
+
+    def dot_input(self, x, name):
+        return self.T.dot_input(name, x) if isinstance(self.T, LazyWeights) else x
 
     def rope_dims(self, L):
         return self.n_rot
@@ -1298,13 +1339,15 @@ class Model:
             else:
                 both = fused[e]
                 Ge, Ue = both[:ffe], both[ffe:]
-            u = x @ Ue.T + (bU[e] if bU is not None else 0)
+            up = self.tensor_name(L, "ffn_up_exps.weight" if fused is None else "ffn_gate_up_exps.weight")
+            gate = self.tensor_name(L, "ffn_gate_exps.weight") if fused is None else up
+            u = self.dot_input(x, up) @ Ue.T + (bU[e] if bU is not None else 0)
             if Ge is not None:
-                a = self.expert_act(x @ Ge.T + (bG[e] if bG is not None else 0), u)
+                a = self.expert_act(self.dot_input(x, gate) @ Ge.T + (bG[e] if bG is not None else 0), u)
             else:
                 a = f(u)
             acts[rows, slots] = a
-            y = a @ Dn[e].T + (bD[e] if bD is not None else 0)
+            y = self.dot_input(a, self.tensor_name(L, "ffn_down_exps.weight")) @ Dn[e].T + (bD[e] if bD is not None else 0)
             out[rows] += y if self.moe_weight_before else wts[rows, slots][:, None] * y
         if latent is not None:
             routed = self.w(L, "ffn_routed_norm.weight")
@@ -1422,7 +1465,8 @@ class Model:
         return np.sqrt(np.mean(x * x, axis=-1) + self.eps)
 
     def logits(self, xf):
-        y = xf @ self.U.T
+        name = "output.weight" if "output.weight" in self.T else "token_embd.weight"
+        y = self.dot_input(xf, name) @ self.U.T
         if self.out_bias is not None:
             y = y + self.out_bias
         if self.logit_scale != 1.0:
@@ -1474,6 +1518,9 @@ class Model:
         acts, heads, a_norm, m_norm, a_vec, m_vec, a_div, m_div = [], [], [], [], [], [], [], []
         for L in range(self.n_layer):
             x, act, hv, a_out, m_out, ad, md = self.block(L, x, pos, st, rec)
+            if getattr(rec, "layer_done", None):
+                rec.layer_done(L)
+            check_stop()
             x = x.astype(np.float32, copy=False)
             assert x.dtype == np.float32, f"layer {L} produced {x.dtype}"
             resid.append(x.astype(np.float16))
@@ -1537,6 +1584,13 @@ class Qwen2(Model):
 class Qwen3Moe(Qwen2):
     """Qwen3-MoE (30B-A3B, 235B-A22B…): softmax router, top-k weights renormalized."""
     moe_norm = True
+
+
+class Qwen3VL(Qwen2):
+    """Text-only Qwen3-VL. All three positional axes agree on text tokens, so
+    interleaved M-RoPE reduces to the ordinary split-half rotary embedding.
+    The image encoder and its DeepStack injections require the vision runtime.
+    """
 
 
 class OLMoE(Model):
@@ -2341,6 +2395,9 @@ class Gemma3n(Model):
             first = _rms(first @ w("proj.weight").T, w("post_norm.weight"), self.eps)
             corr[1:] += first
             X = corr.astype(np.float32)
+            if getattr(rec, "layer_done", None):
+                rec.layer_done(L)
+            check_stop()
             resid.append(X[a].astype(np.float16))
             acts.append(act.astype(np.float16))
             heads.append(hv.reshape(n, -1).astype(np.float16))
@@ -2479,6 +2536,8 @@ class StreamModel(Model):
         acts, heads, a_vec, m_vec, a_norm, m_norm = [], [], [], [], [], []
         for L in range(self.n_layer):
             X, act, hv, a, m = self.stream_layer(L, X, pos, st, rec)
+            if getattr(rec, "layer_done", None):
+                rec.layer_done(L)
             resid.append(self.read_head(X).astype(np.float16))
             acts.append(act.astype(np.float16))
             heads.append(np.asarray(hv).reshape(n, -1).astype(np.float16))
@@ -3054,8 +3113,8 @@ class Inkling2(Model):
         self.beta_linear = float(g("activation.situ_linear_beta"))
         self.U = self.U[:int(g("vocab_size_unpadded") or len(self.U))]
 
-    def w(self, L, part):
-        return self.T.get(f"blk.{self.phys[L]}.{part}")
+    def tensor_name(self, L, part):
+        return f"blk.{self.phys[L]}.{part}"
 
     def uses_rope(self, L):
         return False
@@ -3206,6 +3265,8 @@ class Inkling2(Model):
                     x, blocks = start_x, list(start_blocks)
             message = self._mix(bank, bank_out, self.w(L, "loop_msg_query.weight")) if turn else None
             x, act, hv, a, m = self.layer(L, x, blocks, message, pos, st, rec)
+            if getattr(rec, "layer_done", None):
+                rec.layer_done(L)
             resid.append(read(blocks, x).astype(np.float16))
             acts.append(act.astype(np.float16))
             heads.append(hv.reshape(n, -1).astype(np.float16))
@@ -3229,6 +3290,47 @@ class Inkling2(Model):
         rec.add("mlp_norm", np.stack(m_norm, 1).astype(np.float32))
         rec.add("final_rms", self.final_scale(out).astype(np.float32))
         return self.final(out)
+
+
+def _indexer_top_k(scores, k):
+    """Pick the same tied keys as llama.cpp's GCC CPU partial_sort heap.
+
+    The indexer's ReLU can leave several exact zeros at the cutoff. Sort the
+    ordinary rows in NumPy and resolve only those boundary ties with a heap.
+    """
+    order = np.argsort(-scores, axis=-1, kind="stable")
+    keep = order[:, :k].copy()
+    lo = np.arange(len(scores))
+    cutoff = scores[lo, order[:, k - 1]]
+    tied = np.isfinite(cutoff) & (cutoff == scores[lo, order[:, k]])
+    for row_id in np.flatnonzero(tied):
+        row = scores[row_id]
+        heap = list(range(k))
+
+        def adjust(hole, item):
+            start = hole
+            child = 2 * hole + 1
+            while child < k:
+                if child + 1 < k and row[heap[child + 1]] <= row[heap[child]]:
+                    child += 1
+                heap[hole] = heap[child]
+                hole = child
+                child = 2 * hole + 1
+            while hole > start:
+                parent = (hole - 1) // 2
+                if row[heap[parent]] <= row[item]:
+                    break
+                heap[hole] = heap[parent]
+                hole = parent
+            heap[hole] = item
+
+        for j in range(k // 2 - 1, -1, -1):
+            adjust(j, heap[j])
+        for j in range(k, len(row)):
+            if row[j] > row[heap[0]]:
+                adjust(0, j)
+        keep[row_id] = heap
+    return keep
 
 
 class GlmDsa(DeepSeek2):
@@ -3263,8 +3365,8 @@ class GlmDsa(DeepSeek2):
             types = [int(L < 2 or (L - 2) % 4 == 0) if long else 1 for L in range(physical)]
         self.own_indexer = [bool(types[p]) for p in self.phys]
 
-    def w(self, L, part):
-        return self.T.get(f"blk.{self.phys[L]}.{part}")
+    def tensor_name(self, L, part):
+        return f"blk.{self.phys[L]}.{part}"
 
     def again(self, L):
         """Is this visit a layer's second run of the loop?"""
@@ -3307,7 +3409,7 @@ class GlmDsa(DeepSeek2):
         score = np.einsum("nht,nh->nt", qk, weight)
         score = np.where(np.arange(t)[None] > np.asarray(pos)[:, None], -np.inf, score)
         dropped = np.ones((n, t), bool)
-        np.put_along_axis(dropped, np.argsort(-score, -1, kind="stable")[:, :self.top_k], False, -1)
+        np.put_along_axis(dropped, _indexer_top_k(score, self.top_k), False, -1)
         return dropped
 
     def mixer(self, L, h, pos, st, rec):
@@ -3361,7 +3463,7 @@ class GlmDsa(DeepSeek2):
 # architecture name in the GGUF -> class. Aliases are families llama.cpp builds with the same graph.
 ARCHS = {
     "llama": Llama, "granite": Granite, "granitemoe": Granite,
-    "qwen2": Qwen2, "qwen3": Qwen2, "phi3": Phi3,
+    "qwen2": Qwen2, "qwen3": Qwen2, "qwen3vl": Qwen3VL, "phi3": Phi3,
     "qwen2moe": Qwen2, "qwen3moe": Qwen3Moe, "olmoe": OLMoE,
     "deepseek2": DeepSeek2, "gpt-oss": GptOss, "glm4": Glm4, "glm4moe": Glm4,
     "lfm2": Lfm, "lfm3": Lfm,
@@ -3848,6 +3950,21 @@ def _b64(a):
     return base64.b64encode(np.ascontiguousarray(a, dtype=np.float32).tobytes()).decode()
 
 
+def token_kind(text, token_type=None):
+    """A visible token category. Model probabilities do not classify whole replies."""
+    if token_type in (2, 3, 4, 5, 6):
+        return {2: "Unknown token", 3: "Control token", 4: "User-defined token",
+                5: "Unused token", 6: "Byte token"}[token_type]
+    if not text or text.isspace():
+        return "Whitespace"
+    stripped = text.strip()
+    if stripped.isnumeric():
+        return "Number"
+    if any(c.isalpha() for c in stripped):
+        return "Text"
+    return "Punctuation or symbol"
+
+
 def attribute(model, A, pos, target):
     """Direct logit attribution at one position: how much each part of the model added to the target's score.
     A: the recorded arrays (a trace, or a Recorder's columns joined). Every number is exact, not an estimate:
@@ -3921,13 +4038,19 @@ def position_detail(ws, tid, pos, target=None, which=None, log=print):
     # logit lens: what the hidden state after each layer would predict
     lg = model.logits(model.final(resid))
     lens = []
+    physical = getattr(model, "phys", list(range(model.n_layer)))
+    visits = {}
     for L in range(lg.shape[0]):
         row = lg[L]
         m = row.max()
         lse = m + np.log(np.exp(row - m).sum())
-        top = np.argpartition(-row, 5)[:5]
+        take = min(5, len(row))
+        top = np.argpartition(-row, take - 1)[:take]
         top = top[np.argsort(-row[top])]
-        lens.append({"after": L, "top": [ic._tok(v, int(i), float(np.exp(row[i] - lse))) for i in top],
+        layer = physical[L - 1] if L else None
+        visit = visits[layer] = visits.get(layer, 0) + 1
+        lens.append({"after": L, "layer": layer, "visit": visit,
+                     "top": [ic._tok(v, int(i), float(np.exp(row[i] - lse))) for i in top],
                      "target_p": float(np.exp(row[target] - lse)),
                      "target_rank": int((row > row[target]).sum()) + 1})
     flat = nd.ravel()
@@ -3955,15 +4078,25 @@ def position_detail(ws, tid, pos, target=None, which=None, log=print):
             I, W = A[f"attn{L}_i"][pos], A[f"attn{L}_w"][pos].astype(np.float32)   # [H, keep]
             attn[L] = [{"head": h, "top": [[int(j), round(float(w), 4)] for j, w in zip(I[h], W[h]) if 0 <= j <= pos and w > 0]}
                        for h in range(I.shape[0])]
-    top = [{"id": int(i), "text": v["texts"][i], "p": float(np.exp(lp))} for i, lp in zip(A["top_ids"][pos], A["top_lp"][pos])]
+    def kind(i):
+        return token_kind(tok.piece(i), tok.types[i] if i < len(tok.types) else None)
+
+    top = [{"id": int(i), "text": v["texts"][i], "p": float(np.exp(lp)), "kind": kind(int(i))}
+           for i, lp in zip(A["top_ids"][pos], A["top_lp"][pos])]
+    pushes = layer_attn + layer_mlp
+    strongest = int(np.argmax(pushes))
     return {"pos": pos, "reading": ic._tok(v, ids[pos]), "actual_next": ic._tok(v, ids[pos + 1]),
-            "target": ic._tok(v, target), "target_logit": logit, "top": top,
+            "target": ic._tok(v, target), "actual_kind": kind(ids[pos + 1]),
+            "target_logit": logit, "top": top, "prediction_layer": physical[-1],
+            "strongest_push": {"layer": physical[strongest], "score": float(pushes[strongest]), "step": strongest + 1},
+            "attribution_exact": model.attribution_exact,
+            "softcap_final": model.softcap_final,
             "embedding_push": emb + att["constant"], "layer_attn": layer_attn.tolist(), "layer_mlp": layer_mlp.tolist(),
             "neuron_push": _b64(nd), "neuron_act": _b64(act), "shape": list(act.shape),
             "top_up": pick(up), "top_down": pick(down), "loudest": pick(loud),
             "heads": heads_out[:24], "head_layout": {L: model.head_layout(L) for L in range(model.n_layer)},
             "kinds": model.kinds() if hasattr(model, "kinds") else None,
             "attention": attn, "lens": lens, "stale": _stale(ws, info), "experts": experts,
-            "note": "Pushes are direct effects on the final score (direct logit attribution): a neuron's push = its "
-                    "activation × (its ffn_down column · the target's unembedding direction, after the final norm). "
-                    "They add up exactly to the target's logit; indirect effects through later layers are not split out."}
+            "note": "The final output head makes the prediction. The logit lens applies that head to intermediate "
+                    "states. Layer pushes estimate direct contributions using recorded activations and omit indirect "
+                    "effects through later layers."}

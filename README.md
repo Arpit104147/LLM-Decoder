@@ -78,6 +78,16 @@ in each workspace).
 
 ## How it works
 
+### Study a GGUF
+
+Open **Study a model** to read a GGUF directly. The app uses the model file and its local runtimes for the following tools.
+
+- **Architecture** draws the layer map and exports it as SVG. **Run live** advances the diagram on actual layer-completion events. After a run, select a token, layer and pass to project its recorded state through the output head. The final head still makes the generation decision.
+- **Film** animates the file-derived route. **Every layer in order** expands known repeated blocks, and **Measure token flow** adds actual attention targets, expert choices, neuron activations and next-token predictions on supported text models.
+- **Layers & data** lists every inventoried tensor, including its shard and byte offset. Browse any expert slice, row or column. Unknown GGML encodings still appear in the inventory with their byte spans. Spans can include alignment padding.
+- **Code** produces a standalone NumPy implementation for supported architectures or a runner for your installed llama.cpp. The score compares token IDs and probabilities on identical prefixes while advancing one token at a time. It measures agreement for the specific file and reference backend used in the run.
+- **Export original files** makes a local copy of the original GGUF shards and selected companion files. Workspace exports separately apply your edits. The export verifies the emitted tensor names, shapes, formats and sizes before replacing an existing output.
+
 ### Chat & trace: how it works and its limits
 
 - The model's maths is written out in numpy (`trace_core.py`): one generic decoder plus a few lines per family.
@@ -86,7 +96,7 @@ in each workspace).
   | Family | Covers |
   |---|---|
   | Llama (`llama`) | Llama 1/2/3/3.1+/3.2/3.3, Mistral 7B / Nemo / Small 3 (files whose architecture is `llama`; the newer `mistral3` isn't yet), Mixtral (MoE), Yi, SmolLM 1/2, DeepSeek-R1-Distill-Llama |
-  | Qwen (`qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen3next`) | Qwen 2/2.5/3, DeepSeek-R1-Distill-Qwen, Qwen-MoE, Qwen3-30B-A3B / 235B-A22B, Qwen3.5 / Qwen3-Next |
+  | Qwen (`qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen3next`, `qwen3vl`) | Qwen 2/2.5/3, DeepSeek-R1-Distill-Qwen, Qwen-MoE, Qwen3-30B-A3B / 235B-A22B, Qwen3.5 / Qwen3-Next and Qwen3-VL text input |
   | Gemma (`gemma`, `gemma2`, `gemma3`) | Gemma 1/2/3 (soft-capping, sliding windows, post-norms) |
   | Phi (`phi3`) | Phi-3, Phi-3.5, Phi-4 |
   | Granite (`granite`, `granitemoe`) | IBM Granite 3.x dense and MoE |
@@ -108,7 +118,7 @@ in each workspace).
   | NemoChonk (`nemochonk`) | three streams, gated delta memory, indexer attention |
   | Inkling 2 (`inkling2`, `inkling2_loop`) | looped middle layers, block attention residuals, distance biases, SiTU experts. Also run on the real Inkling 2 Mini file |
   | GLM-5 family (`glm-dsa`, `glm-loop`) | GLM-5 / 5.1 / 5.2 and GLM-5.4 (sparse attention; GLM-5.4's twice-run layers). Checked on tiny models only: no real file was available. Needs a llama.cpp that knows `glm-loop` to test |
-  | **Not yet** | Dory 2 (`dory2`), Qwen3-VL, DeepSeek V3.2 / V4, Kimi K3, MiniMax M2/M3, ERNIE 4.5, EXAONE 4, Seed-OSS, SmolLM3, LFM2-MoE, Cohere 2, and older ones (Falcon 1, GPT-NeoX, StableLM, Phi-2, BLOOM…). Vision/audio encoders: only the text model is traced |
+  | **Requires a compatible native backend for text inference** | Dory 2 (`dory2`), DeepSeek V3.2 / V4, Kimi K3, MiniMax M2/M3, ERNIE 4.5, EXAONE 4, Seed-OSS, SmolLM3, LFM2-MoE, Cohere 2 and older families such as Falcon 1, GPT-NeoX, StableLM, Phi-2 and BLOOM. Image and audio traces are outside the Python execution path. |
 
   Models of other architectures show which one is missing (and can still be chatted with through llama.cpp). Separate `.scale`
   tensors (some NVFP4 and QAT files) are applied as llama.cpp applies them; Fix answers doesn't edit a scaled weight,

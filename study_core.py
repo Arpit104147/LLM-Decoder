@@ -10,7 +10,10 @@ Where the maths comes from is always stated ("status"):
   names     worked out from the tensor names and shapes only: a likely reading, not verified
 """
 import math
+import shutil
+import tempfile
 import threading
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -49,12 +52,16 @@ FORMATS = {
     "Q2_0": "2 bits per number (−1, 0, 1, 2 times the scale) with one scale per 64.",
     "NVFP4": "NVIDIA's 4-bit floating point: one 8-bit scale per 16 numbers.",
     "MXFP4": "Open-compute 4-bit floating point: one shared exponent per 32 numbers.",
+    "F8_E4M3": "8-bit floating point with four exponent bits and three fraction bits.",
+    "PTQ1_0": "Ternary values with one 16-bit scale shared by 128 weights.",
     "I8": "8-bit integers.", "I32": "32-bit integers.",
 }
 
 
 def bits_per_weight(type_name):
     from gguf_compat import quant_type
+    if type_name.startswith("GGML_TYPE_"):
+        return None
     bs, ts = GGML_QUANT_SIZES[quant_type(type_name)]
     return 8 * ts / bs
 
@@ -142,15 +149,17 @@ def open_model(path):
         m = _OPEN.get(str(p))
         if m and m["stamp"] == stamp:
             return m
-        reader = core.open_gguf(p)[0]
+        reader = core.open_gguf(p, allow_opaque=True)[0]
         meta = {k: core.json_safe(v) for k, v in core.read_metadata(reader).items()}
         if not meta.get("general.architecture"):
             raise ValueError("This GGUF file doesn't say which architecture it is")
         tensors = {}
-        for t in reader.tensors:
-            shape = tuple(int(x) for x in reversed([int(v) for v in t.shape]))
-            tensors[t.name] = {"name": t.name, "shape": shape, "type": t.tensor_type.name,
-                               "n": int(t.n_elements), "bytes": int(t.n_bytes)}
+        for shard, part in zip(parts, getattr(reader, "parts", [reader])):
+            for t in part.tensors:
+                shape = tuple(int(v) for v in reversed(t.shape))
+                tensors[t.name] = {"name": t.name, "shape": shape, "type": t.tensor_type.name,
+                                   "n": int(t.n_elements), "bytes": int(t.n_bytes),
+                                   "shard": shard.name, "offset": int(t.data_offset)}
         m = {"path": str(p), "parts": [str(x) for x in parts], "stamp": stamp, "meta": meta, "tensors": tensors,
              "reader": reader, "tok": None}
         while len(_OPEN) >= 2:
@@ -199,33 +208,35 @@ def local_models():
 
 # ---------------------------------------------------------------- looking at a tensor's numbers
 
-def peek(path, name, row=0, rows=8, cols=10):
-    """A small window of one tensor's real values (only those rows are read and unpacked)."""
+def peek(path, name, row=0, rows=8, cols=10, column=0, indices=None):
+    """A window into any slice of a tensor, decoding only overlapping blocks."""
     m = open_model(path)
     if name not in m["tensors"]:
         raise ValueError(f"No tensor named {name!r} in this file")
     info = m["tensors"][name]
+    if info["type"].startswith("GGML_TYPE_"):
+        raise ValueError(f"{name} uses {info['type']}. This build can show the tensor's metadata and copy its bytes.")
     t = tensor(m, name)
     shape = info["shape"]
-    data, where = t.data, []
-    while data.ndim > (2 if len(shape) > 1 else 1):               # 3D expert tensors: show the first one
-        data, where = data[0], where + [0]
-    if len(shape) == 1:
-        full = core._decode(np.ascontiguousarray(data), t.tensor_type).reshape(-1)
-        total, width, row = 1, full.size, 0
-        block = full[None, :]
-    else:
-        total, width = shape[-2], shape[-1]
-        row = max(0, min(int(row), total - 1))
-        chunk = np.ascontiguousarray(data[row:row + 64])
-        block = core._decode(chunk, t.tensor_type).reshape(len(chunk), width)
+    leading = shape[:-2]
+    indices = [0] * len(leading) if indices is None else list(indices)
+    if len(indices) != len(leading) or any(not 0 <= int(i) < n for i, n in zip(indices, leading)):
+        raise ValueError("Tensor slice indices are outside its shape.")
+    where = list(map(int, indices))
+    total, width = (shape[-2] if len(shape) > 1 else 1), shape[-1]
+    row = max(0, min(int(row), total - 1))
+    column = max(0, min(int(column), width - 1))
+    outer = int(np.ravel_multi_index(tuple(where), leading)) if leading else 0
+    rows = max(1, min(int(rows), 32, total - row))
+    cols = max(1, min(int(cols), 32, width - column))
+    block = core.tensor_tile(t, outer * total + row, rows, column, cols)
     v = block.astype(np.float64)
-    return {**info, "shape": list(shape), "row": row, "n_rows": total, "n_cols": width, "slice": where,
-            "values": [[float(f"{x:.5g}") for x in r[:cols]] for r in block[:rows]],
+    return core.json_safe({**info, "shape": list(shape), "row": row, "column": column, "n_rows": total,
+            "n_cols": width, "slice": where, "values": block.tolist(),
             "stats": {"of": int(v.size), "min": float(v.min()), "max": float(v.max()), "mean": float(v.mean()),
                       "std": float(v.std())},
             "bits": round(bits_per_weight(info["type"]), 2), "how": FORMATS.get(info["type"], ""),
-            **{k: v2 for k, v2 in _describe(name).items() if k in ("role", "explain", "group")}}
+            **{k: v2 for k, v2 in _describe(name).items() if k in ("role", "explain", "group")}})
 
 
 # ---------------------------------------------------------------- where the data is
@@ -278,13 +289,16 @@ def layer_table(m):
         items = sorted(found[i], key=lambda x: -x[1]["bytes"])
         rests = {r for r, _t in items}
         kinds = ic.layer_kinds(rests)
+        if arch == "dory2" and "ssm_conv1d.weight" in rests:
+            kinds = ["gated delta product"] + [k for k in kinds if k not in ("attention", "state-space")]
         notes = []
         if isinstance(pat, list) and i < len(pat) and "attention" in kinds:
             notes.append("sliding window" if pat[i] else "full window")
         kvh = meta.get(f"{arch}.attention.head_count_kv")
         if isinstance(kvh, list) and i < len(kvh) and kvh[i] and "attention" in kinds:
             notes.append(f"{kvh[i]} KV heads")
-        if n_layer and i >= n_layer:
+        nextn = int(meta.get(f"{arch}.nextn_predict_layers") or 0)
+        if n_layer and i >= n_layer - nextn:
             notes.append("draft-token layer (unused in ordinary replies)")
         tensors = []
         for rest, t in items:
@@ -296,7 +310,7 @@ def layer_table(m):
     return rows
 
 
-def storage(m):
+def storage(m, rows=None):
     by_group, by_type = {}, {}
     for name, t in m["tensors"].items():
         g = _describe(name)["group"]
@@ -307,12 +321,14 @@ def storage(m):
     for a in by_group.values():
         a["label"], a["what"] = GROUPS.get(a["group"], GROUPS["other"])
     for b in by_type.values():
-        b["how"] = FORMATS.get(b["type"], "")
-        b["bits"] = round(bits_per_weight(b["type"]), 2)
+        bits = bits_per_weight(b["type"])
+        b["how"] = FORMATS.get(b["type"], "Unknown encoding. Byte spans can include alignment padding." if bits is None else "")
+        b["bits"] = None if bits is None else round(bits, 2)
     key = lambda x: -x["bytes"]
+    grouped = {t["name"] for row in (layer_table(m) if rows is None else rows) for t in row["tensors"]}
     return {"by_group": sorted(by_group.values(), key=key), "by_type": sorted(by_type.values(), key=key),
             "globals": [{**t, "role": _describe(n)["role"], "group": _describe(n)["group"], "explain": _describe(n)["explain"]}
-                        for n, t in m["tensors"].items() if not ic.LAYER_RX.match(n)]}
+                        for n, t in m["tensors"].items() if n not in grouped]}
 
 
 def _per(v, i, default=None):
@@ -398,6 +414,9 @@ def features(m):
 def engine_support(m):
     meta = m["meta"]
     arch = meta.get("general.architecture")
+    opaque = sorted({t["type"] for t in m["tensors"].values() if t["type"].startswith("GGML_TYPE_")})
+    if opaque:
+        return {"supported": False, "reason": f"Local Python has no weight decoder for {', '.join(opaque)}."}
     if arch not in tc.ARCHS:
         return {"supported": False, "reason": f"The tracer can't run the '{arch}' architecture yet."}
     model = meta.get("tokenizer.ggml.model")
@@ -405,6 +424,14 @@ def engine_support(m):
         return {"supported": False, "reason": f"The tracer can't tokenize '{model}' models yet."}
     if model == "gpt2" and meta.get("tokenizer.ggml.pre") not in tc.PRE_VERIFIED:
         return {"supported": False, "reason": f"Splitting rule '{meta.get('tokenizer.ggml.pre')}' isn't implemented."}
+    if not meta.get("tokenizer.ggml.tokens") or "token_embd.weight" not in m["tensors"]:
+        return {"supported": False, "reason": "This file needs both the vocabulary and embedding weights to run."}
+    names = list(m["tensors"])
+    weights = tc.LazyWeights({}, names, {n: tc._unpadded(m["tensors"][n]["shape"]) for n in names}, budget=0)
+    try:
+        tc._check_weight_scales(weights)
+    except ValueError as e:
+        return {"supported": False, "reason": str(e)}
     return {"supported": True, "reason": None}
 
 
@@ -429,7 +456,7 @@ def overview(path):
             "architecture": arch, "file_bytes": size, "params": total, "n_tensors": len(m["tensors"]),
             "n_layers": int(g("block_count") or len(rows)), "hidden": D, "vocab": V,
             "context": g("context_length"), "settings": settings(meta), "features": features(m),
-            "engine": engine_support(m), "storage": storage(m),
+            "engine": engine_support(m), "storage": storage(m, rows),
             "layers": [{**r, "state": s["parts"]} for r, s in zip(rows, state)],
             "memory": {"ram_bytes": ram, "file_bytes": size, "kv_per_token": per_token, "fixed_state": fixed,
                        "kv_at_4096": per_token * 4096 + fixed, "full_precision": total * 4,
@@ -563,49 +590,241 @@ def ngram(path, text):
 
 # ---------------------------------------------------------------- real numbers for the film
 
+def _film_input(m, text, tok=None):
+    tok = tok if tok is not None else get_tokenizer(m)
+    ids = [int(i) for i in tc.prompt_ids(tok, str(text)[:300])[:24]]
+    tokens = [{"id": i, "text": tok.piece(i)} for i in ids]
+    gram = None
+    if m["meta"].get("general.architecture") == "qwen4exp" and m["meta"].get("qwen4exp.ple.layer_multipliers"):
+        h = ngram_settings(m["meta"])
+        gram = []
+        for pos, i in enumerate(ids):
+            prev = [ids[j] if j >= 0 else None for j in range(pos - h["n"] + 1, pos)]
+            rows, groups = ple_rows(h, i, prev)
+            gram.append({"rows": rows, "words": [tok.piece(t) for t in groups[-1]["tokens"]]})
+    return ids, tokens, gram
+
+
+def film_input(path, text):
+    _, tokens, gram = _film_input(open_model(path), text)
+    return {"tokens": tokens, "ngram": gram}
+
+
+def export_original(path, include_projectors=True, log=print, cancel=None):
+    """Copy the original GGUF set without converting formats or running the model."""
+    first = resolve(path)
+    sources = list(core.split_parts(first))
+    if include_projectors:
+        sources += [Path(p) for p in core.find_companions(first)]
+    for p in sources:
+        with p.open("rb") as f:
+            if f.read(4) != b"GGUF":
+                raise ValueError(f"{p.name} is missing the GGUF signature.")
+    stamp = core._parts_stamp(sources)
+    size = sum(s[1] for s in stamp)
+    root = core.WORKSPACES.parent / "exports"
+    core.check_disk_space(root, size, "the original GGUF export")
+    tc.check_stop()
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / (core.workspace_name_for(first) + "-" + uuid.uuid4().hex[:10])
+    with tempfile.TemporaryDirectory(prefix=".copy-", dir=root) as folder:
+        staging = Path(folder) / "bundle"
+        staging.mkdir()
+        for src in sources:
+            log(f"Copying {src.name}")
+            target = staging / src.name
+            with src.open("rb") as read, target.open("wb") as write:
+                for chunk in iter(lambda: read.read(8 * 1024 ** 2), b""):
+                    if cancel is not None and cancel.is_set():
+                        raise tc.Stopped("Stopped")
+                    write.write(chunk)
+            if target.stat().st_size != src.stat().st_size:
+                raise RuntimeError(f"Copy verification failed for {src.name}.")
+            shutil.copystat(src, target)
+        tc.check_stop()
+        if core._parts_stamp(sources) != stamp:
+            raise RuntimeError("A source file changed during the copy.")
+        staging.rename(dest)
+    return {"path": str(dest), "files": [p.name for p in sources], "size": size}
+
+
 def film_values(path, text, log=lambda m: None, cancel=None):
-    """Runs the model on a short text and keeps, for the last token, what the film draws: which earlier tokens each
-    layer attended to, which experts and neurons were used, and the likeliest next tokens."""
+    """Measure every input position in one causal pass, with a bounded payload."""
     import time
     m = open_model(path)
     support = engine_support(m)
     if not support["supported"]:
         raise ValueError(support["reason"])
     started = time.time()
+    tc.unload()
     log("Opening the model (weights are read as each layer needs them)…")
     model, tok, _meta = tc.load_file(m["path"], lowmem_budget=int(0.4 * (core.total_ram() or 8e9)))
-    ids = tc.prompt_ids(tok, str(text)[:300])[:24]
+    ids, tokens, gram = _film_input(m, text, tok)
     if not ids:
         raise ValueError("Type some text first")
     st, rec = tc.State(model.n_layer), tc.Recorder()
     log(f"Running {len(ids)} tokens through {model.n_layer} layers…")
     xf = model.forward(ids, st, rec)
-    logits = np.asarray(model.logits(xf)[-1], np.float64)
-    prob = np.exp(logits - logits.max())
-    prob /= prob.sum()
-    top = [(tok.piece(int(i)) if i < len(tok.tokens) else f"#{i}", float(prob[i])) for i in np.argsort(-prob)[:5]]
+    logits = np.asarray(model.logits(xf), np.float64)
+    if np.isnan(logits).any() or np.isposinf(logits).any() or not np.isfinite(logits).any(axis=-1).all():
+        raise ValueError("This pass produced invalid logits")
+    prob = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    prob /= prob.sum(axis=-1, keepdims=True)
+    top_ids = np.argsort(-prob, axis=-1, kind="stable")[:, :5]
     cols = {k: np.concatenate(v) for k, v in rec.cols.items()}
     act = cols.get("act")
-    layers = {}
+    physical = getattr(model, "phys", list(range(model.n_layer)))
+    positions = [{"layers": {}, "top": [[tok.piece(int(i)) if i < len(tok.tokens) else f"#{i}",
+                                         float(prob[j, i]), int(i)] for i in top_ids[j]]} for j in range(len(ids))]
+    seen = {}
     for L in range(model.n_layer):
-        item = {}
-        if f"attn{L}_i" in cols:
-            where, w = cols[f"attn{L}_i"][-1], cols[f"attn{L}_w"][-1].astype(np.float64)      # [heads, kept]
-            mean = np.zeros(len(ids))
-            for h in range(where.shape[0]):
-                keep = where[h] >= 0
-                np.add.at(mean, where[h][keep], w[h][keep])
-            item["attention"] = [[i, round(float(v / where.shape[0]), 4)] for i, v in enumerate(mean)]
-        if f"moe{L}_ids" in cols:
-            item["experts"] = {"ids": [int(x) for x in cols[f"moe{L}_ids"][-1]],
-                               "weights": [round(float(x), 4) for x in cols[f"moe{L}_w"][-1]]}
-        elif act is not None and act.shape[2] > 1:
-            a = act[-1, L].astype(np.float64)
-            item["neurons"] = [[int(i), round(float(a[i]), 3)] for i in np.argsort(-np.abs(a))[:14]]
-        layers[L] = item
-    return {"text": str(text)[:300], "tokens": [{"id": int(i), "text": tok.piece(int(i))} for i in ids],
+        tc.check_stop()
+        layer = physical[L]
+        visit = seen[layer] = seen.get(layer, 0) + 1
+        for pos, data in enumerate(positions):
+            item = {}
+            if f"attn{L}_i" in cols:
+                where = cols[f"attn{L}_i"][pos]
+                weights = cols[f"attn{L}_w"][pos].astype(np.float64)
+                mean = np.zeros(pos + 1)
+                for h in range(len(where)):
+                    keep = (where[h] >= 0) & (where[h] <= pos)
+                    np.add.at(mean, where[h][keep], weights[h][keep])
+                item["attention"] = [[i, round(float(v / len(where)), 5)] for i, v in enumerate(mean)]
+            if f"moe{L}_ids" in cols:
+                item["experts"] = {"ids": cols[f"moe{L}_ids"][pos].tolist(),
+                                   "weights": cols[f"moe{L}_w"][pos].astype(float).round(5).tolist()}
+            elif act is not None and act.shape[2] > 1:
+                a = act[pos, L].astype(np.float64)
+                neurons = np.flatnonzero(np.isfinite(a) & (a != 0))
+                best = neurons[np.argsort(-np.abs(a[neurons]), kind="stable")[:14]]
+                if len(best):
+                    item["neurons"] = [[int(i), round(float(a[i]), 4)] for i in best]
+            item["norms"] = {label: round(float(cols[key][pos, L]), 5)
+                             for label, key in (("Mixer output L2", "attn_norm"), ("MLP output L2", "mlp_norm"))
+                             if key in cols and np.isfinite(cols[key][pos, L])}
+            data["layers"][f"{layer}:{visit}"] = item
+    last = positions[-1]
+    return {"text": str(text)[:300], "tokens": tokens, "ngram": gram,
             "embedding": [[round(float(x), 4) for x in row] for row in model.embed(ids)[:, :24]],
-            "layers": layers, "top": top, "seconds": round(time.time() - started, 1)}
+            "positions": positions, "layers": {int(k.split(":")[0]): v for k, v in last["layers"].items()},
+            "top": [pair[:2] for pair in last["top"]], "seconds": round(time.time() - started, 1)}
+
+
+class _LiveRecorder(tc.Recorder):
+    """Publish a visit only after its real layer operation has completed."""
+    def __init__(self, physical, position, count, emit, cancel):
+        super().__init__()
+        self.physical, self.visit_count = physical, {}
+        self.position, self.count, self.emit, self.cancel = position, count, emit, cancel
+        self.resid = None
+
+    def add(self, key, arr):
+        if key.startswith(("attn", "moe")):
+            super().add(key, arr)
+        elif key == "resid":
+            self.resid = arr
+
+    def layer_done(self, L):
+        if self.cancel is not None and self.cancel.is_set():
+            raise tc.Stopped("Stopped")
+        layer = self.physical[L]
+        visit = self.visit_count[layer] = self.visit_count.get(layer, 0) + 1
+        points = []
+        experts = self.cols.get(f"moe{L}_ids")
+        mix = self.cols.get(f"moe{L}_w")
+        keys, weights = self.cols.get(f"attn{L}_i"), self.cols.get(f"attn{L}_w")
+        for i in range(self.count):
+            item = {"position": self.position + i}
+            if experts and mix:
+                item["experts"] = [[int(e), float(w)] for e, w in zip(experts[-1][i], mix[-1][i])]
+            if keys and weights:
+                src, w = keys[-1][i].ravel(), weights[-1][i].ravel()
+                valid = src >= 0
+                mean = np.bincount(src[valid], weights=w[valid], minlength=self.position + i + 1) / keys[-1].shape[1]
+                item["attention"] = [[int(j), float(mean[j])] for j in np.argsort(-mean)[:5] if mean[j] > 0]
+            points.append(item)
+        self.emit({"event": "layer", "layer": layer, "pass": visit, "index": L, "points": points})
+        self.cols.clear()
+
+
+_LIVE_PROBES = {}
+
+
+def _predictions(probabilities, tok):
+    best = np.argsort(-probabilities, kind="stable")[:5]
+    return [{"id": int(i), "text": tok.piece(int(i)), "p": float(probabilities[i]),
+             "kind": tc.token_kind(tok.piece(int(i)), tok.types[i])} for i in best]
+
+
+def live_path(path, text, max_new=4, log=print, emit=None, cancel=None):
+    """A short real text continuation, with layer visits streamed from the local forward pass."""
+    emit = emit or (lambda _event: None)
+    m = open_model(path)
+    support = engine_support(m)
+    if not support["supported"]:
+        raise ValueError(support["reason"])
+    tc.unload()
+    log("Opening the original GGUF for a local model pass…")
+    model, tok, _ = tc.load_file(m["path"], lowmem_budget=int(0.4 * (core.total_ram() or 8e9)))
+    ids, tokens, gram = _film_input(m, text, tok)
+    if not ids:
+        raise ValueError("Enter a prompt with at least one token.")
+    physical = getattr(model, "phys", list(range(model.n_layer)))
+    st = tc.State(model.n_layer)
+    generated, residuals = [], []
+    emit({"event": "prompt", "tokens": tokens, "ngram": gram, "visits": model.n_layer})
+    for step in range(max_new):
+        if cancel is not None and cancel.is_set():
+            raise tc.Stopped("Stopped")
+        emit({"event": "forward", "start": st.pos, "count": len(ids), "step": step})
+        rec = _LiveRecorder(physical, st.pos, len(ids), emit, cancel)
+        logits = model.logits(model.forward(ids, st, rec)[-1:])[0].astype(np.float64)
+        if np.isnan(logits).any() or np.isposinf(logits).any() or not np.isfinite(logits).any():
+            raise ValueError("The model produced invalid logits.")
+        prob = np.exp(logits - logits.max())
+        prob /= prob.sum()
+        if rec.resid is not None:
+            residuals.append(rec.resid)
+        candidates = _predictions(prob, tok)
+        token = candidates[0]["id"]
+        stop = tok.is_stop(token)
+        if not stop:
+            generated.append(token)
+        emit({"event": "prediction", "position": st.pos - 1, "stop": bool(stop),
+              "candidates": candidates,
+              "reply": tok.decode(generated)})
+        if stop:
+            break
+        ids = [token]
+    key = uuid.uuid4().hex
+    _LIVE_PROBES.clear()
+    if residuals:
+        _LIVE_PROBES[key] = (m["stamp"], physical, np.concatenate(residuals, axis=0))
+    return {"reply": tok.decode(generated), "prompt_tokens": len(tokens), "generated_tokens": len(generated),
+            "probe": key if residuals else None}
+
+
+def live_probe(path, key, token_pos, layer, visit, log=print, cancel=None):
+    """Read one saved intermediate state through the model's actual output head."""
+    data = _LIVE_PROBES.get(key)
+    m = open_model(path)
+    if data is None or data[0] != m["stamp"]:
+        raise ValueError("Run the model again to refresh the intermediate states.")
+    _, physical, residuals = data
+    matches = [i for i, l in enumerate(physical, 1) if l == layer]
+    if not 0 <= token_pos < len(residuals) or not 1 <= visit <= len(matches):
+        raise ValueError("This token or layer visit was not recorded.")
+    tc.check_stop()
+    log("Applying the final norm and output head to the saved layer state…")
+    model, tok, _ = tc.load_file(m["path"], lowmem_budget=int(0.4 * (core.total_ram() or 8e9)))
+    x = residuals[token_pos, matches[visit - 1]][None].astype(np.float32)
+    scores = model.logits(model.final(x))[0].astype(np.float64)
+    if np.isnan(scores).any() or np.isposinf(scores).any() or not np.isfinite(scores).any():
+        raise ValueError("The intermediate state has no valid output scores.")
+    prob = np.exp(scores - scores.max())
+    prob /= prob.sum()
+    return {"position": token_pos, "layer": layer, "visit": visit, "candidates": _predictions(prob, tok)}
 
 
 # ---------------------------------------------------------------- the maths, step by step
@@ -838,6 +1057,28 @@ ENGINE_OPS = {"nemochonk": _nemochonk_ops, "inkling2": _inkling_ops, "inkling2_l
               "glm-dsa": _glm_ops, "glm-loop": _glm_ops, "qwen4exp": _qwen4_ops}
 
 
+def _layer_visits(arch, g, rows):
+    """Use the checkpoint's physical layer IDs in order, expanding known loop layouts."""
+    layers = [r["index"] for r in rows if not any(n.startswith("draft-token") for n in r["notes"])]
+    layers.sort()
+    if arch == "dory2":
+        start = int(g("input_layer_count") or 0)
+        stop = start + int(g("recurrent_layer_count") or 0)
+        repeat = int(g("num_loops") or 1)
+    elif arch in ("inkling2_loop", "glm-loop"):
+        start = int(g("loop.start") or 0)
+        stop = int(g("loop.end") or 0)
+        repeat = int(g("loop.count") or 1)
+    else:
+        start = stop = repeat = 0
+    if not (0 <= start < stop <= len(layers) and 1 < repeat <= 64):
+        return [{"layer": i, "pass": 1} for i in layers]
+    before = [{"layer": i, "pass": 1} for i in layers if i < start]
+    loop = [{"layer": i, "pass": visit} for visit in range(1, repeat + 1) for i in layers if start <= i < stop]
+    after = [{"layer": i, "pass": 1} for i in layers if i >= stop]
+    return before + loop + after
+
+
 def pipeline(path):
     """Every operation a token goes through, grouped by layer type, with the formulas, real sizes and tensor names."""
     m = open_model(path)
@@ -845,13 +1086,13 @@ def pipeline(path):
     arch, g, D, V = dims(m)
     fam = _family(m)
     rows = layer_table(m)
-    checked = fam["cls"] is not None
+    checked = engine_support(m)["supported"]
     base_status = "checked" if checked else "names"
 
     def t(part, name, layer=None):
         """A tensor reference {part, name, shape, type} if the file has it."""
         x = m["tensors"].get(name if layer is None else f"blk.{layer}.{name}")
-        return None if x is None else {"part": part, "name": x["name"], "shape": list(x["shape"]), "type": x["type"]}
+        return None if x is None else {"part": part, **{k: x[k] for k in ("name", "shape", "type", "bytes", "shard", "offset")}}
 
     def op(kind, title, say, math_, tensors=(), status=base_status):
         return {"kind": kind, "title": title, "say": say, "math": [x for x in math_ if x],
@@ -906,10 +1147,12 @@ def pipeline(path):
                 "temperature 0: simply take the highest score"], status="checked")]
     return {"architecture": arch, "name": meta.get("general.name"), "n_layers": int(g("block_count") or len(rows)),
             "hidden": D, "vocab": V, "pre": pre, "types": list(types.values()), "post": post,
+            "visits": _layer_visits(arch, g, rows),
             "layers": [{"index": i, "type": t["key"]} for i, t in sorted((i, t) for t in types.values() for i in t["layers"])],
-            "status_note": {"checked": "This maths runs in the Python engine and matches llama.cpp.",
-                            "names": "This architecture isn't run by the engine: the maths is read from tensor names "
-                                     "and shapes, so treat it as a likely reading, not a verified one."}[base_status]}
+            "status_note": {"checked": "The steps use GGUF metadata and the local Python implementation. "
+                                       "Use the Code tab to measure parity for this checkpoint.",
+                            "names": "The file supplies the tensor names, shapes and metadata. "
+                                     "The Python engine has no verified execution path for this file."}[base_status]}
 
 
 def _layer_ops(m, r, fam, op, t):
@@ -1005,6 +1248,15 @@ def _layer_ops(m, r, fam, op, t):
                        "s ← exp(Δ·A)·s + Δ·B·x", "y = C·s + D·x", "out = (y ⊙ silu(z)) · W_out"],
                       [ref("W_in", "ssm_in.weight"), ref("conv", "ssm_conv1d.weight"), ref("W_x", "ssm_x.weight"),
                        ref("A", "ssm_a"), ref("W_out", "ssm_out.weight")]))
+    if "gated delta product" in kinds:
+        ops.append(op("delta", "Gated DeltaProduct updates recurrent memory",
+                      "Projected token vectors pass through a causal convolution. Several gated updates "
+                      "write into the running state for each input token.",
+                      [f"updates per token = {g('ssm.householder_count') or '?'}",
+                       "query reads from updated state → output projection"],
+                      [ref("Q", "attn_q.weight"), ref("K", "attn_k.weight"), ref("V", "attn_v.weight"),
+                       ref("convolution", "ssm_conv1d.weight"), ref("decay", "ssm_alpha.weight"),
+                       ref("update gates", "ssm_beta.weight"), ref("output", "ssm_out.weight")], status="source"))
     if "convolution" in kinds and "shortconv.in_proj.weight" in parts:
         ops.append(op("conv", "Short convolution", "The last few tokens are mixed by a small filter instead of attention.",
                       ["[b, c, x] = h · W_in", "out = (c ⊙ conv(b ⊙ x)) · W_out"],
@@ -1020,7 +1272,7 @@ def _layer_ops(m, r, fam, op, t):
              ["a = RMSNorm(a)" if "post_attention_norm.weight" in parts and "ffn_norm.weight" in parts else None,
               f"x = x + a × {float(g('residual_scale')):g}" if g("residual_scale") else "x = x + a"],
              [ref("post", "post_attention_norm.weight")])
-    has_mixer = any(o["kind"] in ("qkv", "attention", "linear", "ssm", "conv", "rwkv") for o in ops)
+    has_mixer = any(o["kind"] in ("qkv", "attention", "linear", "delta", "ssm", "conv", "rwkv") for o in ops)
     has_ffn = "MLP" in kinds or "MoE MLP" in kinds
     if has_mixer and not (fam["parallel"] and has_ffn):
         ops.append(add)

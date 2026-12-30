@@ -1789,15 +1789,16 @@ function renderInsp() {
   el.innerHTML = `
     <div class="row" style="justify-content:space-between;align-items:flex-start">
       <div><h2>Token #${C.sel}: ${tokHTML(d.actual_next)}</h2>
-        <div class="small muted">Predicted at position ${d.pos}, while reading ${tokHTML(d.reading)} · explaining ${isActual ? "the token that came next" : `the alternative ${tokHTML(d.target)}`}</div></div>
+        <div class="small muted">${esc(d.actual_kind || "Token")} · predicted by the output head after layer ${d.prediction_layer ?? nL - 1}, while reading ${tokHTML(d.reading)} · explaining ${isActual ? "the token that came next" : `the alternative ${tokHTML(d.target)}`}</div></div>
       <button class="sm" id="insBack">Whole reply</button>
     </div>
     ${d.stale ? `<div class="note warn" style="margin-top:8px">${ICON.warn}<div>Weights changed since this trace was recorded; these pushes mix old activations with new weights.</div></div>` : ""}
     <h3>Candidates <span class="small muted">click one to explain it instead</span></h3>
-    <div class="cands">${d.top.map(t => `<span class="tk click ${t.id === d.target.id ? "on" : ""}" data-tgt="${t.id}" title="id ${t.id}">${tokShow(t.text) || "<i>∅</i>"} <small>${pct(t.p)}</small></span>`).join("")}</div>
+    <div class="cands">${d.top.map(t => `<span class="tk click ${t.id === d.target.id ? "on" : ""}" data-tgt="${t.id}" title="ID ${t.id} · ${esc(t.kind || "Token")}">${tokShow(t.text) || "<i>∅</i>"} <small>${pct(t.p)}</small></span>`).join("")}</div>
 
     <h3>Where the push came from <span class="small muted">direct effect on the score (logit) of ${tokHTML(d.target)}</span></h3>
-    <div class="pushsum"><div>Token embedding<b>${sgn(d.embedding_push, 2)}</b></div><div>All attention<b>${sgn(sumA, 2)}</b></div><div>All MLPs<b>${sgn(sumM, 2)}</b></div><div>= Final score<b>${d.target_logit.toFixed(2)}</b></div></div>
+    <div class="pushsum"><div>Embedding + bias<b>${sgn(d.embedding_push, 2)}</b></div><div>All attention<b>${sgn(sumA, 2)}</b></div><div>All MLPs<b>${sgn(sumM, 2)}</b></div><div>${d.attribution_exact === false ? "Approximate sum" : d.softcap_final ? "Sum before soft cap" : "Direct score sum"}<b>${d.target_logit.toFixed(2)}</b></div></div>
+    ${d.strongest_push ? `<p class="small muted">Largest direct layer contribution to this candidate · layer ${d.strongest_push.layer} · ${sgn(d.strongest_push.score, 2)}</p>` : ""}
     <table class="lp" style="margin-top:6px"><thead><tr><th>Layer</th><th>Mixer</th><th>Attention / mixer push</th><th></th><th>MLP push</th><th></th></tr></thead><tbody>
       ${d.layer_attn.map((a, L) => `<tr><td class="n">${L}</td><td class="small muted">${esc(kindOf(L))}</td><td>${dvBar(a, max)}</td><td class="n">${sgn(a, 2)}</td><td>${dvBar(d.layer_mlp[L], max)}</td><td class="n">${sgn(d.layer_mlp[L], 2)}</td></tr>`).join("")}</tbody></table>
     <p class="small muted" style="margin:4px 0 0">Push is the <b>direct</b> effect only: it always favours the last layers, because their output reaches the score straight away. Earlier layers work through the later ones; <b>Which layers really decided it</b> below measures that.</p>
@@ -1838,7 +1839,7 @@ function renderInsp() {
 
     <h3>Logit lens <span class="small muted">what the hidden state after each layer would predict</span></h3>
     <table class="lp"><thead><tr><th>After layer</th><th>Top guess</th><th style="text-align:right">p</th><th>${tokHTML(d.target)} p</th><th style="text-align:right">rank</th></tr></thead><tbody>
-      ${d.lens.map(r => `<tr><td class="n">${r.after === 0 ? "embedding" : r.after - 1}</td><td>${tokHTML(r.top[0])}</td><td class="n">${pct(r.top[0].score)}</td>
+      ${d.lens.map(r => `<tr><td class="n">${r.after === 0 ? "embedding" : (r.layer ?? r.after - 1) + (r.visit > 1 ? " · pass " + r.visit : "")}</td><td>${tokHTML(r.top[0])}</td><td class="n">${pct(r.top[0].score)}</td>
         <td><div class="pbar"><div style="width:${(r.target_p * 100).toFixed(1)}%"></div></div></td><td class="n">${fmtInt(r.target_rank)}</td></tr>`).join("")}</tbody></table>
     <p class="small muted" style="margin-top:12px">${esc(d.note)}</p>`;
   drawNeuronHeat();
@@ -2477,5 +2478,6 @@ fetch("/api/app").then(r => r.json()).then(a => {
 </script>
 <script src="/static/study.js"></script>
 <script src="/static/film.js"></script>
+<script src="/static/architecture.js"></script>
 </body>
 </html>

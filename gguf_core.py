@@ -30,7 +30,7 @@ from gguf import GGUFWriter, GGUFValueType as VT, GGMLQuantizationType as QT
 from gguf.constants import GGML_QUANT_SIZES
 from gguf.quants import IQ4_NL, NVFP4, quantize
 
-from gguf_compat import GGUFReader, Q2_0, binary_codes, dequantize, encode_blocks, quant_type
+from gguf_compat import F8_E4M3, GGUFReader, PTQ1_0, Q2_0, binary_codes, dequantize, encode_blocks, quant_type
 
 ROOT = Path(__file__).resolve().parent
 # the packaged app is read-only, so it points LLMDECODER_DATA at a folder in your home
@@ -41,7 +41,7 @@ SPLIT_RX = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<n>\d{5})\.gguf$", re.
 CHUNK_VALUES = 4_000_000     # numbers decoded at once when streaming a tensor (~16 MB as float32)
 # Codecs provided by gguf, plus the local block encoders in gguf_compat and kquants.
 REQUANTIZABLE = {QT.BF16, QT.Q4_0, QT.Q4_1, QT.Q5_0, QT.Q5_1, QT.Q8_0, QT.TQ1_0, QT.TQ2_0, QT.MXFP4}
-EXTRA_ENCODERS = {QT.Q1_0, Q2_0, QT.NVFP4, QT.IQ4_NL}
+EXTRA_ENCODERS = {QT.Q1_0, Q2_0, QT.NVFP4, QT.IQ4_NL, F8_E4M3, PTQ1_0}
 INT_TYPES = {QT.I8: np.int8, QT.I16: np.int16, QT.I32: np.int32, QT.I64: np.int64}
 EXACT_TYPES = ("F64", "I8", "I16", "I32", "I64")     # tensor types whose numbers don't fit a float32
 PLAIN_TYPES = {QT.F32, QT.F16, QT.F64, *INT_TYPES}
@@ -453,9 +453,9 @@ class SplitReader:
     """The parts of a split model (model-00001-of-00004.gguf, ...) read as ONE model:
     metadata from the first part, tensors from all parts (each stays memory-mapped from its own file)."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, allow_opaque=False):
         self.paths = [str(p) for p in paths]
-        self.parts = [GGUFReader(p, "r") for p in self.paths]
+        self.parts = [GGUFReader(p, "r", allow_opaque=allow_opaque) for p in self.paths]
         self.fields = self.parts[0].fields
         self.tensors = [t for r in self.parts for t in r.tensors]
         names = [t.name for t in self.tensors]
@@ -479,17 +479,17 @@ def split_parts(src):
     return parts
 
 
-def open_gguf(src):
+def open_gguf(src, *, allow_opaque=False):
     """GGUFReader for a normal file, SplitReader for a split model."""
     parts = split_parts(src)
     if len(parts) == 1:
-        r = GGUFReader(str(parts[0]), "r")
+        r = GGUFReader(str(parts[0]), "r", allow_opaque=allow_opaque)
         sc = r.fields.get("split.count")
         if sc is not None and field_value(sc) > 1:
             raise ValueError(f"{Path(src).name} says it is one of {field_value(sc)} parts of a split model, but its name "
                              f"doesn't follow the usual '-00001-of-0000N.gguf' pattern, so the other parts can't be found.")
         return r, parts
-    return SplitReader(parts), parts
+    return SplitReader(parts, allow_opaque=allow_opaque), parts
 
 
 def workspace_name_for(path):
@@ -2181,6 +2181,7 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
             _write_kv(writer, key, value, field)
 
     notes, stored_changed, tmp_files = [], 0, []
+    expected = {}
     tmp = out.with_name(out.name + ".partial")       # a failed export never destroys the previous one
     try:
         for e in man:
@@ -2202,6 +2203,7 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
                 if target != e["type"]:
                     note = f"kept your exact values: stored as {tname} instead of {e['type']}"
                 writer.add_tensor(e["name"], data, raw_dtype=raw)
+                expected[e["name"]] = (tuple(e["numpy_shape"]), tname, int(data.nbytes))
                 src_label = {"original": orig_type, "zeros": "new (zeros)", "npy": "resized"}[e["source"]]
                 item = {"name": e["name"], "from": src_label, "to": tname, "note": note,
                         "edited": counts.get(e["name"], 0)}
@@ -2213,17 +2215,33 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
             else:
                 t = ot[e["orig"]]
                 writer.add_tensor(e["name"], t.data, raw_dtype=t.tensor_type if t.data.dtype == np.uint8 else None)
+                expected[e["name"]] = (natural_shape(t), t.tensor_type.name, int(t.n_bytes))
         log(f"Writing {out.name} ...")
         writer.write_header_to_file(path=tmp)
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
         writer.close()
         check = GGUFReader(str(tmp), "r")
-        ok = len(check.tensors) == len(man)
+        actual = {t.name: (natural_shape(t), t.tensor_type.name, int(t.n_bytes)) for t in check.tensors}
+        bad_names = [name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name)]
+        got_arch = field_value(check.fields["general.architecture"])
+        if got_arch != user_meta["general.architecture"]:
+            raise RuntimeError("Export check failed: model architecture changed")
+        if bad_names:
+            raise RuntimeError("Export check failed: tensor names, dimensions, formats or sizes differ for "
+                               + ", ".join(sorted(bad_names)[:5]))
+        originals = {e["name"]: ot[e["orig"]] for e in man if e["name"] not in modified}
+        for exported_tensor in check.tensors:
+            original = originals.get(exported_tensor.name)
+            if original is None:
+                continue
+            before = original.data.view(np.uint8).reshape(-1)
+            after = exported_tensor.data.view(np.uint8).reshape(-1)
+            if not (np.array_equal(before[:64], after[:64]) and np.array_equal(before[-64:], after[-64:])):
+                raise RuntimeError(f"Export check failed: original bytes changed in {exported_tensor.name}")
+        before = after = exported_tensor = None
         del check
         gc.collect()  # release the check's memory map (Windows can't replace a mapped file)
-        if not ok:
-            raise RuntimeError("Export check failed: tensor count differs")
         try:
             os.replace(tmp, out)
         except PermissionError:
@@ -2253,6 +2271,7 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
         log(f"Weights added: {stats['added']:,} = {stats['added_pct']} % of the original size")
     log(f"Done: {out} ({size / 1e6:.1f} MB)")
     result = {"path": str(out), "size": size, "metadata": mdiff, "tensors": notes, "stats": stats,
+              "verified_tensors": len(expected),
               "time": datetime.datetime.now().isoformat(timespec="seconds")}
     if record:                                         # off for internal copies (e.g. the Test tab's fast mode)
         (d / "exports" / "last_export.json").write_text(json.dumps(result, indent=1), encoding="utf-8")

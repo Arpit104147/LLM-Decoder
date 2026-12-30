@@ -3,6 +3,7 @@ LLM Decoder - local web app.
 Run:  python app.py      (opens http://127.0.0.1:8765 in your browser)
 """
 import functools
+import hashlib
 import json
 import math
 import os
@@ -245,9 +246,9 @@ def crashed(e):
 
 def study_dir(path):
     """Where generated code and its score are kept for one model file."""
-    d = core.WORKSPACES.parent / "studies" / core.workspace_name_for(sc.resolve(path))
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    src = sc.resolve(path)
+    key = hashlib.sha256(str(src).encode("utf-8")).hexdigest()[:12]
+    return core.WORKSPACES.parent / "studies" / f"{core.workspace_name_for(src)}-{key}"
 
 
 @app.get("/api/study/models")
@@ -261,10 +262,13 @@ def study_open():
     o = sc.overview(path)
     o["code"] = cg.supported(path)
     saved = study_dir(path) / "score.json"
-    if saved.is_file():
-        r = json.loads(saved.read_text(encoding="utf-8"))
-        if r.get("path") == o["path"]:
-            o["score"] = r
+    if o["code"]["supported"] and saved.is_file():
+        try:
+            r = json.loads(saved.read_text(encoding="utf-8"))
+            if r.get("benchmark") == cg.benchmark_stamp(path, cg.generate(path)):
+                o["score"] = r
+        except (OSError, ValueError):
+            pass
     return jsonify({"overview": o, "pipeline": sc.pipeline(path)})
 
 
@@ -277,7 +281,8 @@ def study_tokenize():
 @app.post("/api/study/tensor")
 def study_tensor():
     b = body()
-    return jsonify(sc.peek(b.get("path"), b.get("name"), b.get("row") or 0))
+    return jsonify(sc.peek(b.get("path"), b.get("name"), b.get("row") or 0,
+                           column=b.get("column") or 0, indices=b.get("indices")))
 
 
 @app.post("/api/study/ngram")
@@ -292,29 +297,75 @@ def study_film():
     ok = sc.engine_support(sc.open_model(b.get("path")))
     if not ok["supported"]:
         return err(ok["reason"])
-    tc.unload()
     return job_response(start_job(sc.film_values, b.get("path"), b.get("text", ""), title="running the model for the film",
                                   stoppable=True))
 
 
-def write_code(path):
-    code = cg.generate(path)
-    f = study_dir(path) / "model.py"
-    f.write_text(code, encoding="utf-8")
+@app.post("/api/study/film/input")
+def study_film_input():
+    b = body()
+    return jsonify(sc.film_input(b.get("path"), b.get("text", "")))
+
+
+@app.post("/api/study/path")
+def study_path():
+    b = body()
+    path, text = b.get("path"), str(b.get("text") or "").strip()
+    if not text or len(text) > 300:
+        return err("Enter a prompt between 1 and 300 characters.")
+    ok = sc.engine_support(sc.open_model(path))
+    if not ok["supported"]:
+        return err(ok["reason"])
+    steps = max(1, min(8, int(b.get("tokens", 4))))
+    return job_response(start_job(sc.live_path, path, text, steps, stream=True, title="following the model's token path"))
+
+
+@app.post("/api/study/path/probe")
+def study_probe():
+    b = body()
+    return job_response(start_job(sc.live_probe, b.get("path"), str(b.get("probe") or ""),
+                                  int(b.get("position", -1)), int(b.get("layer", -1)), int(b.get("visit", 1)),
+                                  title="reading predictions from an intermediate layer"))
+
+
+@app.post("/api/study/export-original")
+def study_export_original():
+    b = body()
+    path = sc.resolve(b.get("path"))
+    return job_response(start_job(sc.export_original, path, bool(b.get("projectors", True)),
+                                  title="copying the original GGUF files"))
+
+
+def write_code(path, native=False):
+    code = cg.generate_native(path) if native else cg.generate(path)
+    f = study_dir(path) / ("model_llama_cpp.py" if native else "model.py")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    write_study_file(f, code)
     return code, f
+
+
+def write_study_file(path, contents):
+    pending = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+    try:
+        pending.write_text(contents, encoding="utf-8")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 @app.post("/api/study/code")
 def study_code():
-    code, f = write_code(body().get("path"))
+    b = body()
+    code, f = write_code(b.get("path"), native=b.get("mode") == "native")
     return jsonify({"code": code, "file": str(f), "lines": len(code.splitlines())})
 
 
 def score_code(path, log=print, cancel=None):
+    tc.unload()
     code, f = write_code(path)
     r = cg.score(path, code, log=log, cancel=cancel)
     r.update(path=sc.open_model(path)["path"], scored_at=time.strftime("%Y-%m-%d %H:%M"))
-    (f.parent / "score.json").write_text(json.dumps(r), encoding="utf-8")
+    write_study_file(f.parent / "score.json", json.dumps(r, allow_nan=False))
     return r
 
 
@@ -324,7 +375,6 @@ def study_code_score():
     ok = cg.supported(path)
     if not ok["supported"]:
         return err(ok["reason"])
-    tc.unload()                                            # llama.cpp and the program need the memory
     return job_response(start_job(score_code, path, title="scoring the generated code against llama.cpp",
                                   stoppable=True))
 

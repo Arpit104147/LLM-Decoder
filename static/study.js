@@ -60,10 +60,31 @@ function stFrame(tab) {
   const tabs = STUDY_TABS.filter(t => !t.when || t.when(o));
   $("#study").innerHTML = `<div class="st-head"><div class="grow"><h1>${esc(o.name)}</h1>
       <div class="muted small mono">${esc(o.architecture)} · ${fmtParams(o.params)} weights · ${fmtBytes(o.file_bytes)}${o.parts.length > 1 ? ` · ${o.parts.length} files` : ""}</div></div>
+      <button id="stExport">Export original files</button>
       <button id="stOther">Study another model</button></div>
     <div class="tabs" role="tablist">${tabs.map(t => `<button class="tab" role="tab" data-st="${t.id}">${esc(t.label)}</button>`).join("")}</div>
     <div id="stBox"></div>`;
   $("#stOther").onclick = () => openStudy(null);
+  $("#stExport").onclick = () => {
+    const dialog = modal(`<h2>Export original GGUF files</h2>
+      <p class="desc">Copy the ${o.parts.length === 1 ? "model file" : o.parts.length + " model shards"} into a new local exports folder. The language-model files use ${fmtBytes(o.file_bytes)}.</p>
+      <label class="row"><input id="stProjectors" type="checkbox" checked> Include companion vision or audio projectors in the same folder</label>
+      <div class="row" style="margin-top:14px"><button data-close>Cancel</button><button class="primary" id="stExportConfirm">Copy GGUF files</button></div>
+      <div id="stExportLocation" class="small mono" role="status"></div>`);
+    dialog.q("#stExportConfirm").onclick = async e => {
+      const button = e.target;
+      button.disabled = true;
+      const result = dialog.q("#stExportLocation");
+      try {
+        const r = await runTask("Copying original GGUF files…", "/api/study/export-original",
+                                { path: o.path, projectors: dialog.q("#stProjectors").checked });
+        result.textContent = `Saved ${r.files.length} file(s) in ${r.path}`;
+      } catch (error) {
+        result.textContent = error.message;
+        button.disabled = false;
+      }
+    };
+  };
   document.querySelectorAll("[data-st]").forEach(b => b.onclick = () => stTab(b.dataset.st));
   stTab(tabs.some(t => t.id === tab) ? tab : "overview");
 }
@@ -92,7 +113,7 @@ STUDY_TABS.push({ id: "overview", label: "Overview", show(box) {
         <div class="st-bar" title="${esc(g.label)}: ${fmtBytes(g.bytes)}, ${g.tensors} tensors, ${fmtParams(g.params)} weights"><i style="width:${100 * g.bytes / max}%"></i></div>
         <div class="num">${fmtBytes(g.bytes)} · ${stPct(g.bytes, tot)}</div>`).join("")}</div></div>
     <div class="card"><h2>Number formats</h2><div class="st-scroll"><table class="t"><thead><tr><th>Format</th><th>Bits per weight</th><th>Size</th><th>Tensors</th><th>How a number is stored</th></tr></thead>
-      <tbody>${o.storage.by_type.map(t => `<tr><td class="mono">${esc(t.type)}</td><td class="mono">${t.bits}</td><td class="mono">${fmtBytes(t.bytes)}</td><td class="mono">${t.tensors}</td><td>${esc(t.how)}</td></tr>`).join("")}</tbody></table></div></div>
+      <tbody>${o.storage.by_type.map(t => `<tr><td class="mono">${esc(t.type)}</td><td class="mono">${t.bits ?? "—"}</td><td class="mono">${fmtBytes(t.bytes)}</td><td class="mono">${t.tensors}</td><td>${esc(t.how)}</td></tr>`).join("")}</tbody></table></div></div>
     <div class="card"><h2>Memory to run it</h2><table class="t"><tbody>
       <tr><td>Weights as stored</td><td class="mono">${fmtBytes(mem.file_bytes)}${mem.ram_bytes ? ` of ${fmtBytes(mem.ram_bytes)} RAM here: ${mem.fits ? "fits" : "does not fit comfortably"}` : ""}</td></tr>
       <tr><td>Kept per token written (attention cache, 16-bit)</td><td class="mono">${fmtBytes(mem.kv_per_token)}</td></tr>
@@ -200,45 +221,83 @@ function stStrip(layers, on) {
 
 STUDY_TABS.push({ id: "layers", label: "Layers & data", show(box) {
   const o = ST.o;
-  const rows = ts => ts.map(t => `<tr data-t="${esc(t.name)}" tabindex="0" style="cursor:pointer"><td class="k">${esc(t.name)}</td><td><b>${esc(t.role)}</b><div class="small muted">${esc(t.explain)}</div></td>
+  const indexedCount = o.layers.reduce((n, layer) => n + layer.tensors.length, 0);
+  const sharedCount = o.storage.globals.length;
+  let request = 0;
+  const rows = ts => ts.map(t => `<tr><td><button class="sm mono" data-t="${esc(t.name)}">${esc(t.name)}</button></td>
+    <td><b>${esc(t.role)}</b><div class="small muted">${esc(t.explain)}</div></td>
     <td class="mono">${stDims(t.shape)}</td><td class="mono">${esc(t.type)}</td><td class="a mono">${fmtBytes(t.bytes)}</td></tr>`).join("");
   const table = ts => `<div class="st-scroll"><table class="t"><thead><tr><th>Tensor</th><th>What it stores</th><th>Shape</th><th>Format</th><th style="text-align:right">Size</th></tr></thead><tbody>${rows(ts)}</tbody></table></div>`;
-  box.innerHTML = `<div class="card"><h2>The ${o.layers.length} layers</h2><p class="desc">A token passes through them from 0 to ${o.layers.length - 1}. Choose one to see what it stores.</p><div id="stStripBox"></div></div>
-    <div class="card" id="stLayer"></div>
-    <div class="card" id="stPeek"><h2>Values</h2><p class="desc">Choose a tensor row above or below to read its numbers from the file.</p></div>
-    <div class="card"><h2>Shared by all layers</h2>${table(o.storage.globals)}</div>`;
-  const peek = async (name, row) => {
-    const el = box.querySelector("#stPeek");
+  box.innerHTML = `<div class="card"><h2>Tensors by layer</h2>
+      <p class="desc">${fmtInt(indexedCount + sharedCount)} of ${fmtInt(o.n_tensors)} GGUF tensors listed. ${fmtInt(indexedCount)} belong to numbered layers and ${fmtInt(sharedCount)} are listed under other stored tensors.</p>
+      <div id="stStripBox"></div></div>
+    <div class="card" id="stLayer"${o.layers.length ? "" : " hidden"}></div>
+    <div class="card" id="stPeek"><h2>Tensor values</h2><p class="desc">Choose a tensor to browse its slices, rows and columns.</p></div>
+    <div class="card"><h2>Other stored tensors</h2>${table(o.storage.globals)}</div>`;
+  const el = box.querySelector("#stPeek");
+  const field = (key, label, value, max) =>
+    `<label>${label}<input type="number" min="0" max="${max}" value="${value}" name="${key}" required></label>`;
+  async function peek(name, row = 0, column = 0, indices, reveal = false) {
+    const current = ++request;
     try {
-      const r = await stPost("/api/study/tensor", { name, row });
-      el.innerHTML = `<h2 class="mono">${esc(r.name)}</h2><p class="desc"><b>${esc(r.role)}.</b> ${esc(r.explain)}<br>${esc(r.type)} (${r.bits} bits per weight): ${esc(r.how)}</p>
-        <div class="row small" style="margin-bottom:8px"><span>${stDims(r.shape)} = ${fmtInt(r.n)} numbers · ${fmtBytes(r.bytes)}</span>
-        ${r.n_rows > 1 ? `<label class="row">from row <input type="number" id="stRow" min="0" max="${r.n_rows - 1}" value="${r.row}" style="width:120px"> of ${fmtInt(r.n_rows)}</label>` : ""}
-        ${r.slice.length ? `<span class="badge">expert ${r.slice[0]}</span>` : ""}</div>
-        <div class="st-scroll"><table class="st-values">${r.values.map((v, i) => `<tr><td class="muted">${r.row + i}</td>${v.map(x => `<td>${x}</td>`).join("")}${r.n_cols > v.length ? "<td>…</td>" : ""}</tr>`).join("")}</table></div>
-        <p class="small muted">Of the ${fmtInt(r.stats.of)} numbers read: smallest ${r.stats.min.toPrecision(3)}, largest ${r.stats.max.toPrecision(3)}, mean ${r.stats.mean.toPrecision(3)}, spread ${r.stats.std.toPrecision(3)}.</p>`;
-      const inp = el.querySelector("#stRow");
-      if (inp) inp.onchange = () => peek(name, +inp.value || 0);
-    } catch (e) { el.innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
-  };
-  const bind = el => el.querySelectorAll("[data-t]").forEach(tr => {
-    tr.onclick = async () => { await peek(tr.dataset.t, 0); box.querySelector("#stPeek").scrollIntoView({ behavior: "smooth", block: "nearest" }); };
-    tr.onkeydown = e => { if (e.key === "Enter") tr.click(); };
+      const r = await stPost("/api/study/tensor", { path: o.path, name, row, column, indices });
+      if (!box.isConnected || current !== request) return;
+      const axes = r.slice.map((v, i) => field("axis" + i, i === 0 && /_exps\./.test(r.name) ? "Expert index" : `Axis ${i + 1} index`, v, r.shape[i] - 1));
+      const values = r.values.map((v, i) =>
+        `<tr><th scope="row">${fmtInt(r.row + i)}</th>${v.map(x => `<td>${esc(typeof x === "number" ? f32(x) : x)}</td>`).join("")}</tr>`).join("");
+      const headers = r.values[0].map((_, i) => `<th scope="col">${fmtInt(r.column + i)}</th>`).join("");
+      const endRow = r.row + r.values.length, endColumn = r.column + r.values[0].length;
+      el.innerHTML = `<h2 class="mono">${esc(r.name)}</h2><p class="desc"><b>${esc(r.role)}.</b> ${esc(r.explain)}<br>
+        ${esc(r.type)} · ${stDims(r.shape)} · ${fmtInt(r.n)} numbers · ${fmtBytes(r.bytes)}<br>
+        <span class="mono">${esc(r.shard)} · byte ${fmtInt(r.offset)}</span></p>
+        <form class="row st-tile-fields" aria-label="Choose a tensor window">
+          ${axes.join("")}${field("row", "First row", r.row, r.n_rows - 1)}${field("column", "First column", r.column, r.n_cols - 1)}
+          <button class="sm" type="submit">Read values</button></form>
+        <div class="st-scroll"><table class="st-values"><thead><tr><th>Row / column</th>${headers}</tr></thead><tbody>${values}</tbody></table></div>
+        <div class="row st-tile-fields"><button class="sm" data-move="prevRows"${r.row === 0 ? " disabled" : ""}>Previous rows</button>
+          <button class="sm" data-move="nextRows"${endRow >= r.n_rows ? " disabled" : ""}>Next rows</button>
+          <button class="sm" data-move="prevCols"${r.column === 0 ? " disabled" : ""}>Previous columns</button>
+          <button class="sm" data-move="nextCols"${endColumn >= r.n_cols ? " disabled" : ""}>Next columns</button></div>
+        <p class="small muted">Showing ${r.stats.of} values. Rows ${fmtInt(r.row)}–${fmtInt(endRow - 1)} of ${fmtInt(r.n_rows)} · columns ${fmtInt(r.column)}–${fmtInt(endColumn - 1)} of ${fmtInt(r.n_cols)}. Indices start at zero.</p>`;
+      el.querySelector("form").onsubmit = e => {
+        e.preventDefault();
+        const values = new FormData(e.target);
+        peek(name, Number(values.get("row")), Number(values.get("column")), r.slice.map((_, i) => Number(values.get("axis" + i))));
+      };
+      const moves = { prevRows: [Math.max(0, r.row - 8), r.column], nextRows: [endRow, r.column],
+        prevCols: [r.row, Math.max(0, r.column - 10)], nextCols: [r.row, endColumn] };
+      el.querySelectorAll("[data-move]").forEach(b => b.onclick = () => peek(name, ...moves[b.dataset.move], r.slice));
+      if (reveal) el.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    } catch (e) {
+      if (box.isConnected && current === request) el.innerHTML = `<div class="note bad">${esc(e.message)}</div>`;
+    }
+  }
+  const bind = area => area.querySelectorAll("[data-t]").forEach(button => {
+    button.onclick = () => peek(button.dataset.t, 0, 0, undefined, true);
   });
-  const layer = i => {
-    ST.layer = i;
-    const l = o.layers.find(x => x.index === i) || o.layers[0];
+  function showLayer(i) {
+    const l = o.layers.find(x => x.index === i) ?? o.layers[0];
+    if (!l) return;
+    ST.layer = l.index;
     box.querySelector("#stStripBox").innerHTML = stStrip(o.layers, l.index);
-    box.querySelectorAll("[data-l]").forEach(b => b.onclick = () => layer(+b.dataset.l));
-    const el = box.querySelector("#stLayer");
-    el.innerHTML = `<h2>Layer ${l.index}: ${esc(l.kinds.join(" + "))}</h2>
-      <p class="desc">${l.notes.length ? esc(l.notes.join(" · ")) + " · " : ""}${fmtParams(l.params)} weights · ${fmtBytes(l.bytes)} · ${l.types.map(esc).join(", ")}</p>
-      ${l.state.map(s => `<p class="small" style="margin:0 0 4px"><b>While writing, it remembers</b> a ${esc(s.what)}: <span class="mono">${esc(s.formula)}</span></p>`).join("")}
-      ${table(l.tensors)}`;
-    bind(el);
-  };
+    box.querySelectorAll("[data-l]").forEach(button => button.onclick = () => showLayer(Number(button.dataset.l)));
+    const panel = box.querySelector("#stLayer");
+    panel.innerHTML = `<div class="row"><h2 class="grow">Layer ${l.index} · ${esc(l.kinds.join(" + "))}</h2>
+      <label><input class="st-find" type="search" placeholder="Filter tensors" aria-label="Filter this layer’s tensors"></label></div>
+      <p class="desc">${fmtInt(l.tensors.length)} tensors · ${fmtParams(l.params)} weights · ${fmtBytes(l.bytes)}${l.notes.length ? " · " + esc(l.notes.join(" · ")) : ""}</p>
+      ${l.state.map(s => `<p class="small"><b>${esc(s.what)}</b> · ${esc(s.formula)}</p>`).join("")}
+      <div class="st-layer-table">${table(l.tensors)}</div>`;
+    const area = panel.querySelector(".st-layer-table");
+    panel.querySelector("input").oninput = e => {
+      const query = e.target.value.trim().toLowerCase();
+      const matches = l.tensors.filter(t => t.name.toLowerCase().includes(query) || t.role.toLowerCase().includes(query));
+      area.innerHTML = matches.length ? table(matches) : '<p class="muted">No matching tensors in this layer.</p>';
+      bind(area);
+    };
+    bind(area);
+  }
   bind(box);
-  layer(ST.layer);
+  showLayer(ST.layer);
 } });
 
 /* ---------------------------------------------------------------- the maths */
@@ -269,31 +328,48 @@ STUDY_TABS.push({ id: "settings", label: "Settings", show(box) {
 /* ---------------------------------------------------------------- the generated program */
 function stScore(r) {
   if (!r) return "";
+  const p = v => v == null ? "—" : (100 * v).toFixed(2) + "%";
+  const difference = r.difference == null ? "unavailable" : (100 * r.difference).toFixed(3) + " percentage points";
+  const checked = r.probability_positions ?? r.positions;
   return `<div class="card st-score"><h2>Score against llama.cpp</h2>
-    <p><b>${r.agreement}%</b> of ${r.positions} next-token predictions are the same <span class="badge ${r.passed ? "ok" : "bad"}">${r.passed ? "passed" : "below the bar"}</span></p>
-    <p class="desc">Average difference in probability ${r.difference.toExponential(1)} (largest ${r.largest.toExponential(1)}) · tokenizer identical on ${r.tokenizer} prompts · ${esc(r.scored_at || "")}.
-      The bar is 95% and an average difference of at most 0.02. On compressed files llama.cpp also rounds the numbers flowing through the weights, which this program does not, so small differences are expected.</p>
-    <div class="st-scroll"><table class="t"><thead><tr><th>Prompt</th><th>llama.cpp</th><th>Probability</th><th>This program</th><th>Probability</th></tr></thead><tbody>
-    ${r.rows.map(x => `<tr><td class="muted">${esc(x.text)}</td><td class="mono">${esc(JSON.stringify(x.llama))}</td><td class="mono">${x.p_llama}</td><td class="mono">${esc(JSON.stringify(x.ours))} ${x.same ? "" : `<span class="badge warn">differs</span>`}</td><td class="mono">${x.p_ours}</td></tr>`).join("")}</tbody></table></div></div>`;
+    <p><b>${r.agreement}%</b> next-token agreement · ${r.matches ?? Math.round(r.positions * r.agreement / 100)} / ${r.positions}
+      <span class="badge ${r.passed ? "ok" : "warn"}">${r.passed ? "Target met on this run" : "Benchmark criteria unmet"}</span></p>
+    <p class="desc">Token IDs matched on ${r.tokenizer} prompts. Mean probability gap ${difference} across ${checked}/${r.positions} positions with aligned reference probabilities.
+      Both programs advance one token at a time along the same continuation. The target requires 95% agreement, identical tokenization and a mean gap of at most two points on at least 95% of the positions.</p>
+    <div class="st-scroll"><table class="t"><thead><tr><th>Prompt / step</th><th>llama.cpp</th><th>Probability</th><th>This program</th><th>Probability</th></tr></thead><tbody>
+    ${r.rows.map(x => `<tr><td class="muted">${esc(x.text)} · ${x.step}</td><td class="mono" title="Token ID ${x.llama_id}">${esc(JSON.stringify(x.llama))}</td><td class="mono">${p(x.p_llama)}</td>
+      <td class="mono" title="Token ID ${x.ours_id}">${esc(JSON.stringify(x.ours))} ${x.same ? "" : `<span class="badge warn">differs</span>`}</td><td class="mono">${p(x.p_ours)}</td></tr>`).join("")}</tbody></table></div></div>`;
 }
 
 STUDY_TABS.push({ id: "code", label: "Code", show(box) {
   const c = ST.o.code;
-  if (!c.supported) { box.innerHTML = `<div class="card"><h2>Program from this file</h2><p class="desc">${esc(c.reason)}</p></div>`; return; }
   box.innerHTML = `<div class="card"><h2>Program from this file</h2>
-      <p class="desc">One readable <code>model.py</code> that needs only numpy and gguf: the tokenizer and the maths of this model, with every step, tensor name, shape and format written in its header.</p>
-      <div class="row"><button class="primary" id="stGen">Generate model.py</button><button id="stRun">Score it against llama.cpp</button></div></div>
+      <p class="desc">${c.supported
+        ? "The standalone NumPy implementation needs the original GGUF. Its header lists the tokenizer, the model operations and the tensors. Chat templates use Jinja2."
+        : esc(c.reason) + " You can generate a runner and tensor inventory for an installed llama.cpp backend that supports this architecture."}</p>
+      <div class="row">${c.supported ? '<button class="primary" id="stGen">Generate model.py</button><button id="stRun">Score against llama.cpp</button>' : ""}
+        <button id="stGenNative">Generate local llama.cpp runner</button></div></div>
     <div id="stScoreBox">${stScore(ST.o.score)}</div><div id="stCodeBox"></div>`;
   const show = r => {
     const el = box.querySelector("#stCodeBox");
-    el.innerHTML = `<div class="card"><div class="row"><h2 class="grow">model.py · ${fmtInt(r.lines)} lines</h2><button class="sm" id="stCopy">Copy</button><button class="sm" id="stSave">Download</button></div>
+    const file = r.file.split(/[\\/]/).at(-1);
+    el.innerHTML = `<div class="card"><div class="row"><h2 class="grow">${esc(file)} · ${fmtInt(r.lines)} lines</h2><button class="sm" id="stCopy">Copy</button><button class="sm" id="stSave">Download</button></div>
       <p class="small muted mono" style="margin:2px 0 0">saved as ${esc(r.file)}</p><pre class="st-code" tabindex="0"></pre></div>`;
     el.querySelector("pre").textContent = r.code;
     el.querySelector("#stCopy").onclick = () => navigator.clipboard.writeText(r.code).then(() => toast("Copied"), () => toast("Copying is blocked here", true));
-    el.querySelector("#stSave").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([r.code], { type: "text/x-python" })); a.download = "model.py"; a.click(); URL.revokeObjectURL(a.href); };
+    el.querySelector("#stSave").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([r.code], { type: "text/x-python" })); a.download = file; a.click(); URL.revokeObjectURL(a.href); };
   };
   if (ST.code) show(ST.code);
-  box.querySelector("#stGen").onclick = async () => { try { ST.code = await stPost("/api/study/code"); show(ST.code); } catch (e) { toast(e.message, true); } };
+  const generate = async mode => {
+    const path = ST.path;
+    try {
+      const r = await stPost("/api/study/code", { path, mode });
+      if (box.isConnected && ST.path === path) { ST.code = r; show(r); }
+    } catch (e) { toast(e.message, true); }
+  };
+  box.querySelector("#stGenNative").onclick = () => generate("native");
+  if (!c.supported) return;
+  box.querySelector("#stGen").onclick = () => generate("numpy");
   box.querySelector("#stRun").onclick = async () => {
     const path = ST.path;
     try {
