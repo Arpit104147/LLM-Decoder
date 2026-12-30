@@ -82,26 +82,33 @@
     const seenKinds = [...new Set(o.layers.flatMap(labeledKinds))];
     const repeats = visits.length - new Set(visits.map(v => v.layer)).size;
     const trace = new Map();
-    let position = 0, selected = o.layers[0]?.index, pinned = false, shownVisit = 1;
-    let tokens = [], candidates = [], active = null, job = null, running = false, drain = null, request = 0;
+    let position = 0, selected = o.layers[0]?.index, pinned = false, followToken = true, shownVisit = 1;
+    let tokens = [], active = null, lastCompleted = null, activeNode = null, phaseNode = null, batch = null, completed = 0;
+    let job = null, running = false, drain = null, request = 0, paint = null, detailAt = 0;
     let source = null, probe = null;
     const predictions = new Map();
     const queue = [];
+    const defaultLimit = o.file_bytes > 10e9 ? 8 : 32;
     box.innerHTML = `<div class="arch-toolbar card">
       <form class="row" id="arch-form">
         <label class="grow">Input prompt<input required maxlength="300" aria-label="Input prompt" value="${escapeLabel(ST.tokText)}"></label>
-        <label>Reply tokens<select id="arch-count">${[1, 2, 4, 8].map(n => `<option${n === 4 ? " selected" : ""}>${n}</option>`).join("")}</select></label>
+        ${o.engine.supported ? `<label>Prompt mode<select id="arch-mode">
+          ${o.tokenizer.has_chat_template ? '<option value="chat">Chat</option>' : ''}
+          <option value="completion">Continue text</option></select></label>` : ""}
+        <label>Reply tokens<select id="arch-count">${[1, 2, 4, 8, 16, 32, 64].map(n => `<option${n === defaultLimit ? " selected" : ""}>${n}</option>`).join("")}</select></label>
         <button type="submit" class="primary">${o.engine.supported ? "Run live" : "Preview route"}</button>
         <button type="button" id="arch-stop" disabled>Stop</button>
       </form>
       <p id="arch-status" class="small muted" role="status">${o.engine.supported
-        ? "Run a short local continuation. The prompt batch and each reply token follow the model’s actual layer visits."
+        ? "Chat uses the model’s conversation template. Continue text extends the prompt directly."
         : escapeLabel(o.engine.reason) + " Preview follows the file-derived layer map."}</p>
       <div class="row film-tokens" id="arch-tokens" aria-label="Choose a processed token"></div>
       <p id="arch-reply" class="mono arch-reply" hidden></p></div>
       <div class="card arch-map">
         <div class="row"><h2 class="grow">Layer topology</h2><span class="small muted">${fmtInt(visits.length)} layer visits${repeats > 0 ? ` · ${repeats} repeated` : ""}</span>
         <button class="sm" id="arch-save">Download SVG</button></div>
+        <div id="arch-progress" class="arch-progress" hidden><span id="arch-progress-text" class="small"></span>
+          <progress id="arch-progress-bar" value="0" max="1" aria-label="Layer visits in this pass"></progress></div>
         <div class="arch-svg" id="arch-svg">${diagram(o)}</div>
         <div class="st-legend">${seenKinds.map(k => `<span><i style="background:${colors[k][0]}"></i>${colors[k][1]}</span>`).join("")}</div>
       </div>
@@ -109,28 +116,33 @@
     const q = s => box.querySelector(s);
     const svg = q("svg"), status = q("#arch-status"), form = q("form");
     const liveNodes = new Map([...svg.querySelectorAll("[data-layer]")].map(node => [Number(node.dataset.layer), node]));
+    const phases = new Map([...svg.querySelectorAll("[data-phase]")].map(node => [node.dataset.phase, node]));
     const marker = q("#arch-token-marker");
     q("#arch-count").disabled = !o.engine.supported;
 
     function phase(next) {
-      svg.querySelectorAll("[data-phase]").forEach(el => el.classList.toggle("arch-active", el.dataset.phase === next));
+      phaseNode?.classList.remove("arch-active");
+      phaseNode = phases.get(next);
+      phaseNode?.classList.add("arch-active");
     }
 
     function tokenControls() {
       const strip = q("#arch-tokens");
-      strip.innerHTML = tokens.map((token, i) => `<button type="button" class="sm mono" data-position="${i}"
-        aria-pressed="${position === i}" title="Position ${i + 1}, token ID ${token.id}">${escapeLabel(visible(token.text) || "∅")} <small>${token.id}</small></button>`).join("");
+      strip.innerHTML = tokens.map((token, i) => `<button type="button" class="sm mono${token.control ? " arch-control-token" : ""}" data-position="${i}"
+        aria-pressed="${position === i}" title="Position ${i + 1}, token ID ${token.id}${token.pending ? " · predicted" : ""}">${escapeLabel(visible(token.text) || "∅")} <small>${token.id}</small></button>`).join("");
       strip.querySelectorAll("button").forEach(b => b.onclick = () => {
         position = Number(b.dataset.position);
+        followToken = false;
         strip.querySelectorAll("button").forEach(other => other.setAttribute("aria-pressed", other === b));
         detail();
       });
     }
 
     function detail() {
+      detailAt = performance.now();
       const el = q("#arch-detail"), layer = layers.get(selected);
       const operations = types.get(selected)?.ops ?? [];
-      const measured = trace.get(`${selected}:${shownVisit}`)?.find(x => x.position === position);
+      const measured = trace.get(`${selected}:${shownVisit}`)?.get(position);
       const count = visits.filter(v => v.layer === selected).length;
       const cache = layer?.state?.map(s => `<li><strong>${escapeLabel(s.what)}</strong> · ${escapeLabel(s.formula)}</li>`).join("");
       const formatReads = (items, label, fn) => items?.length
@@ -144,7 +156,7 @@
       const scores = formatReads(predictions.get(position), "Final output head after the selected token", formatToken);
       el.innerHTML = layer ? `<div class="row"><h2 class="grow">Layer ${selected}</h2>
         ${count > 1 ? `<label class="row">Pass <select id="arch-pass">${Array.from({ length: count }, (_, i) => `<option value="${i + 1}"${shownVisit === i + 1 ? " selected" : ""}>${i + 1}</option>`).join("")}</select></label>` : ""}
-        ${pinned ? '<button class="sm" id="arch-follow">Follow live layer</button>' : ""}
+        ${pinned || !followToken ? '<button class="sm" id="arch-follow">Follow live</button>' : ""}
         <button class="sm" id="arch-weights">See all ${layer.tensors.length} tensors</button></div>
         <p class="small muted">${escapeLabel(layer.kinds.join(" · "))} · ${fmtParams(layer.params)} weights · ${fmtBytes(layer.bytes)}${layer.notes.length ? " · " + escapeLabel(layer.notes.join(" · ")) : ""}</p>
         ${operations.length ? `<div class="arch-ops">${operations.map(op => `<span>${escapeLabel(op.title)}</span>`).join("")}</div>` : ""}
@@ -168,10 +180,38 @@
       if (q("#arch-pass")) q("#arch-pass").onchange = e => { pinned = true; shownVisit = Number(e.target.value); detail(); };
       if (q("#arch-follow")) q("#arch-follow").onclick = () => {
         pinned = false;
+        followToken = true;
+        if (batch) position = batch.start + batch.count - 1;
         if (active) { selected = active.layer; shownVisit = active.pass; }
+        tokenControls();
         detail();
       };
       for (const [i, node] of liveNodes) node.classList.toggle("arch-selected", i === selected);
+    }
+
+    function showProgress(text) {
+      q("#arch-progress").hidden = false;
+      q("#arch-progress-text").textContent = text;
+      q("#arch-progress-bar").max = batch?.visits || visits.length || 1;
+      q("#arch-progress-bar").value = completed;
+    }
+
+    function highlight(event) {
+      active = event;
+      activeNode?.classList.remove("arch-active");
+      activeNode = liveNodes.get(event.layer);
+      if (activeNode) {
+        activeNode.classList.add("arch-active");
+        const rect = activeNode.querySelector("rect");
+        marker.setAttribute("cx", Number(rect.getAttribute("x")) + 96);
+        marker.setAttribute("cy", Number(rect.getAttribute("y")) + 12);
+        marker.setAttribute("visibility", "visible");
+      }
+      if (!pinned) { selected = event.layer; shownVisit = event.pass; }
+      const step = batch?.step ? `Reply token ${batch.step + 1}` : "Prompt";
+      const kind = source === "preview" ? "Diagram preview" : step;
+      showProgress(`${kind} · layer ${event.layer}${repeats ? ` · pass ${event.pass}` : ""}`);
+      if (performance.now() - detailAt > 100) detail();
     }
 
     function process(event) {
@@ -179,58 +219,84 @@
       if (event.event === "prompt") {
         tokens = event.tokens;
         position = tokens.length - 1;
-        phase("embedding");
         tokenControls();
+      } else if (event.event === "loading") {
+        phase("embedding");
+        showProgress("Opening model weights…");
       } else if (event.event === "forward") {
+        batch = event;
+        completed = 0;
+        svg.querySelectorAll(".arch-node.arch-complete").forEach(n => n.classList.remove("arch-complete"));
         phase("stack");
+        if (followToken) position = event.start + event.count - 1;
         if (event.step > 0) {
-          const t = candidates[0];
-          if (t) tokens[event.start] = t;
-          position = event.start;
+          if (tokens[event.start]) tokens[event.start].pending = false;
           tokenControls();
         }
+        showProgress(event.step ? `Preparing reply token ${event.step + 1}…` : "Reading the prompt…");
+      } else if (event.event === "layer_start") {
+        highlight(event);
       } else if (event.event === "layer") {
-        active = event;
-        if (event.points) trace.set(`${event.layer}:${event.pass}`, event.points);
-        const node = liveNodes.get(event.layer);
-        liveNodes.forEach(el => el.classList.toggle("arch-active", el === node));
-        if (node) {
-          const rect = node.firstElementChild.nextElementSibling;
-          marker.setAttribute("cx", Number(rect.getAttribute("x")) + 96);
-          marker.setAttribute("cy", Number(rect.getAttribute("y")) + 12);
-          marker.setAttribute("visibility", "visible");
+        lastCompleted = event;
+        if (event.points?.length) {
+          const key = `${event.layer}:${event.pass}`;
+          if (!trace.has(key)) trace.set(key, new Map());
+          const observations = trace.get(key);
+          event.points.forEach(point => observations.set(point.position, point));
         }
-        status.textContent = `${source === "measured" ? "Measured" : "Diagram preview"} · layer ${event.layer} · pass ${event.pass}`;
-        if (!pinned) { selected = event.layer; shownVisit = event.pass; }
-        detail();
-      } else if (event.event === "prediction") {
+        completed++;
+        liveNodes.get(event.layer)?.classList.add("arch-complete");
+        if (source === "preview") highlight(event);
+        else q("#arch-progress-bar").value = completed;
+      } else if (event.event === "output") {
         phase("output");
         marker.setAttribute("visibility", "hidden");
-        candidates = event.candidates;
-        predictions.set(event.position, candidates);
+        showProgress("Output head · scoring the next token…");
+      } else if (event.event === "prediction") {
+        phase("output");
+        predictions.set(event.position, event.candidates);
+        if (event.stop === false && event.candidates.length) {
+          tokens[event.next_position] = { ...event.candidates[0], pending: true };
+          tokenControls();
+        }
         const reply = q("#arch-reply");
         reply.hidden = false;
         reply.textContent = event.reply || (event.stop ? "End of sequence" : "…");
         detail();
       } else if (event.event === "end") {
         probe = event.probe ?? null;
+        marker.setAttribute("visibility", "hidden");
+        activeNode?.classList.remove("arch-active");
+        active = lastCompleted;
+        if (active && !pinned) { selected = active.layer; shownVisit = active.pass; }
         detail();
         status.textContent = event.message;
+        showProgress(event.stopped ? "Stopped" : event.error ? "Run failed" : "Run complete");
         form.querySelector("[type=submit]").disabled = false;
         q("#arch-stop").disabled = true;
       }
     }
 
-    function enqueue(events) {
+    function enqueuePreview(events) {
       queue.push(...events);
       if (drain !== null || !queue.length) return;
       const next = () => {
         if (!box.isConnected || !queue.length) { drain = null; return; }
         const e = queue.shift();
         process(e);
-        drain = setTimeout(next, source === "preview" ? 110 : Math.max(20, 85 - queue.length * 2));
+        drain = setTimeout(next, 110);
       };
       drain = setTimeout(next, 0);
+    }
+
+    function enqueueLive(events) {
+      queue.push(...events);
+      if (paint !== null || queue.length === 0) return;
+      paint = requestAnimationFrame(() => {
+        paint = null;
+        if (!box.isConnected) { queue.length = 0; return; }
+        for (const event of queue.splice(0)) process(event);
+      });
     }
 
     liveNodes.forEach((node, layer) => {
@@ -240,28 +306,43 @@
     });
 
     async function run(text, nonce) {
-      const started = await api("POST", "/api/study/path", { path, text, tokens: +q("#arch-count").value });
+      const started = await api("POST", "/api/study/path", { path, text, mode: q("#arch-mode").value,
+        tokens: +q("#arch-count").value });
       job = started.job;
-      let since = 0, logSince = 0;
+      q("#arch-stop").disabled = false;
+      const decoder = new TextDecoder();
+      let pending = "", stream;
       try {
+        const response = await fetch(`/api/jobs/${job}/events`);
+        if (!response.ok) throw new Error("The live connection could not be opened.");
+        stream = response.body.getReader();
         while (true) {
-          const r = await api("GET", `/api/jobs/${job}?ssince=${since}&since=${logSince}`);
-          since = r.stream_len;
-          logSince = r.log_len;
-          if (box.isConnected && request === nonce) {
-            if (r.log.length && !since) status.textContent = r.log.at(-1);
-            enqueue(r.stream);
+          const { value, done } = await stream.read();
+          if (done) throw new Error("The live connection closed before the run ended.");
+          pending += decoder.decode(value, { stream: true });
+          const lines = pending.split("\n");
+          pending = lines.pop();
+          for (const line of lines) {
+            const packet = JSON.parse(line);
+            if (box.isConnected && request === nonce) {
+              if (packet.log.length) status.textContent = packet.log.at(-1);
+              enqueueLive(packet.stream);
+            }
+            if (packet.status !== "running") {
+              if (packet.status === "error") return { message: packet.error, error: true };
+              const r = packet.result, stopped = r.stop_reason === "cancelled";
+              const suffix = r.stop_reason === "limit" ? " · reply token limit reached" : "";
+              const message = stopped
+                ? `Stopped after generating ${r.generated_tokens} reply tokens in ${r.seconds}s.`
+                : `Measured ${r.prompt_tokens} input tokens and generated ${r.generated_tokens} reply tokens in ${r.seconds}s${suffix}.`;
+              return { message,
+                probe: r.probe, stopped };
+            }
           }
-          if (r.status !== "running") {
-            return r.status === "done"
-              ? { message: `Measured ${r.result.prompt_tokens} input tokens and generated ${r.result.generated_tokens} reply tokens.`,
-                  probe: r.result.probe }
-              : { message: r.error };
-          }
-          await new Promise(resolve => setTimeout(resolve, 130));
         }
       } finally {
         job = null;
+        if (stream) stream.cancel().catch(() => {});
       }
     }
 
@@ -270,27 +351,30 @@
       const text = form.querySelector("input").value.trim();
       if (!text || running) return;
       const nonce = ++request;
-      trace.clear(); predictions.clear(); tokens = []; candidates = []; active = null; pinned = false; probe = null;
+      trace.clear(); predictions.clear(); tokens = []; batch = null; completed = 0;
+      active = null; lastCompleted = null; pinned = false; probe = null; followToken = true;
       tokenControls(); detail(); phase("tokenizer");
-      svg.querySelectorAll(".arch-node.arch-active").forEach(n => n.classList.remove("arch-active"));
+      svg.querySelectorAll(".arch-node").forEach(n => n.classList.remove("arch-active", "arch-complete"));
+      marker.setAttribute("visibility", "hidden");
       q("#arch-reply").hidden = true;
       form.querySelector("[type=submit]").disabled = true;
-      q("#arch-stop").disabled = false;
+      q("#arch-stop").disabled = o.engine.supported;
       running = true;
       source = o.engine.supported ? "measured" : "preview";
       status.textContent = "Reading the prompt…";
+      showProgress("Tokenizing…");
       try {
         if (o.engine.supported) {
           const result = await run(text, nonce);
-          if (nonce === request) enqueue([{ event: "end", ...result }]);
+          if (nonce === request) enqueueLive([{ event: "end", ...result }]);
         } else {
           const input = await stPost("/api/study/film/input", { path, text });
           if (nonce !== request) return;
-          enqueue([{ event: "prompt", tokens: input.tokens }, { event: "forward", step: 0 },
+          enqueuePreview([{ event: "prompt", tokens: input.tokens }, { event: "forward", step: 0, start: 0, count: input.tokens.length },
             ...visits.map(v => ({ event: "layer", ...v })), { event: "end", message: "Diagram preview complete." }]);
         }
       } catch (e) {
-        if (nonce === request) enqueue([{ event: "end", message: e.message }]);
+        if (nonce === request) enqueueLive([{ event: "end", message: e.message, error: true }]);
       } finally { running = false; }
     };
     q("#arch-stop").onclick = async () => {
@@ -301,7 +385,7 @@
       } else if (source === "preview") {
         request++;
         queue.length = 0;
-        enqueue([{ event: "end", message: "Preview stopped." }]);
+        enqueuePreview([{ event: "end", message: "Preview stopped.", stopped: true }]);
       }
     };
     q("#arch-save").onclick = () => {

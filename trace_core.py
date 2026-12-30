@@ -17,6 +17,7 @@ row j of blk.L.ffn_up / ffn_gate.
 Supported architectures are registered in ARCHS. Each is checked against llama.cpp (test_trace.py).
 """
 import base64
+import codecs
 import gc
 import hashlib
 import json
@@ -234,7 +235,7 @@ class Tokenizer:
             return t
         return ic.token_text(t, "gpt2")
 
-    def decode(self, ids):
+    def decode(self, ids, *, final=True):
         bs = bytearray()
         for i in ids:
             t = self.tokens[i]
@@ -242,7 +243,7 @@ class Tokenizer:
                 bs += t.encode()
             else:
                 bs += bytes(ic._BYTE_DEC.get(ch, 63) for ch in t)
-        return bs.decode("utf-8", errors="replace")
+        return codecs.utf_8_decode(bs, "replace", final)[0]
 
     def is_stop(self, i):
         return i == self.eos or i == getattr(self, "eot", None) or self.types[i] == 3 and self.tokens[i] in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end|>", "</s>")
@@ -312,8 +313,8 @@ class Gemma4Tokenizer(Tokenizer):
     def piece(self, i):
         return SPMTokenizer.piece(self, i)
 
-    def decode(self, ids):
-        return SPMTokenizer.decode(self, ids)
+    def decode(self, ids, *, final=True):
+        return SPMTokenizer.decode(self, ids, final=final)
 
     add_prefix = False
 
@@ -402,13 +403,13 @@ class SPMTokenizer(Tokenizer):
                 return bytes([int(m.group(1), 16)]).decode("latin-1")
         return t if self.types[i] in (3, 4, 5) else t.replace("▁", " ")
 
-    def decode(self, ids):
+    def decode(self, ids, *, final=True):
         bs = bytearray()
         for i in ids:
             t = self.tokens[i]
             m = re.fullmatch(r"<0x([0-9A-Fa-f]{2})>", t) if self.types[i] == 6 else None
             bs += bytes([int(m.group(1), 16)]) if m else (t if self.types[i] in (3, 4, 5) else t.replace("▁", " ")).encode()
-        s = bs.decode("utf-8", errors="replace")
+        s = codecs.utf_8_decode(bs, "replace", final)[0]
         return s[1:] if self.add_prefix and s.startswith(" ") else s
 
     def is_stop(self, i):
@@ -488,8 +489,9 @@ class RwkvTokenizer(Tokenizer):
     def piece(self, i):
         return self.tokens[i] if self.types[i] in (3, 4) else self.raw[i].decode("utf-8", errors="replace")
 
-    def decode(self, ids):
-        return b"".join(self.tokens[i].encode() if self.types[i] in (3, 4) else self.raw[i] for i in ids).decode("utf-8", errors="replace")
+    def decode(self, ids, *, final=True):
+        data = b"".join(self.tokens[i].encode() if self.types[i] in (3, 4) else self.raw[i] for i in ids)
+        return codecs.utf_8_decode(data, "replace", final)[0]
 
 
 TOKENIZERS = {"gpt2": Tokenizer, "llama": SPMTokenizer, "rwkv": RwkvTokenizer, "gemma4": Gemma4Tokenizer}
@@ -768,7 +770,7 @@ def _cpu_dot_input(x, qtype):
 
 
 class LazyWeights:
-    def __init__(self, ot, names, shapes, pending=None, pinned=None, budget=None, cpu_dot=False):
+    def __init__(self, ot, names, shapes, pending=None, pinned=None, budget=None, cpu_dot=False, retain_cache=False):
         self.ot, self.names, self.shapes = ot, set(names), shapes
         self.pending, self.pinned = pending or {}, dict(pinned or {})
         ram = core.total_ram() or 8e9
@@ -776,6 +778,7 @@ class LazyWeights:
         self.cache, self.used = {}, 0                 # (name, expert or None) -> array, insertion order = LRU order
         self.unpacked = 0                             # numbers unpacked so far (for speed estimates)
         self.cpu_dot = cpu_dot
+        self.retain_cache = retain_cache
 
     def dot_input(self, name, x):
         if self.cpu_dot and name in self.ot:
@@ -794,6 +797,10 @@ class LazyWeights:
     def _remember(self, key, arr):
         self.unpacked += arr.size
         if arr.nbytes > self.budget:
+            return arr
+        if self.retain_cache and self.used + arr.nbytes > self.budget:
+            # A dense model reads the same matrices in the same order each
+            # token. LRU would evict them in that order before each reuse.
             return arr
         while self.cache and self.used + arr.nbytes > self.budget:
             old = self.cache.pop(next(iter(self.cache)))
@@ -1234,7 +1241,7 @@ class Model:
         projection of the token's embedding."""
         n = len(ids)
         table = self.table_rows("per_layer_token_embd.weight", ids).reshape(n, -1, width) * np.float32(math.sqrt(width))
-        proj = x0 @ self.T["per_layer_model_proj.weight"].T * np.float32(1.0 / math.sqrt(self.D))
+        proj = self.dot_input(x0, "per_layer_model_proj.weight") @ self.T["per_layer_model_proj.weight"].T * np.float32(1.0 / math.sqrt(self.D))
         proj = _rms(proj.reshape(n, -1, width), self.T["per_layer_proj_norm.weight"], self.eps)
         return ((proj + table) * np.float32(1.0 / math.sqrt(2.0))).astype(np.float32)
 
@@ -1327,7 +1334,7 @@ class Model:
         ffe = U.shape[1] if fused is None else fused.shape[1] // 2
         acts = np.zeros((n, k, ffe), np.float32)
         latent = self.w(L, "ffn_latent_down.weight")          # experts may work on a narrower copy of the vector
-        inp = h if latent is None else h @ latent.T
+        inp = h if latent is None else self.dot_input(h, self.tensor_name(L, "ffn_latent_down.weight")) @ latent.T
         out = np.zeros((n, self.D if latent is None else latent.shape[0]), np.float32)
         for e in np.unique(idx):
             rows, slots = np.nonzero(idx == e)
@@ -1353,14 +1360,14 @@ class Model:
             routed = self.w(L, "ffn_routed_norm.weight")
             if routed is not None:
                 out = _rms(out, routed, self.eps)
-            out = out @ self.w(L, "ffn_latent_up.weight").T
+            out = self.dot_input(out, self.tensor_name(L, "ffn_latent_up.weight")) @ self.w(L, "ffn_latent_up.weight").T
         act = acts.reshape(n, k * ffe)
         sg = np.ones(n, np.float32)
         if self.w(L, "ffn_up_shexp.weight") is not None:
             sa, so = self.dense_ffn(L, self.shared_input(L, h), "_shexp")
             gi = self.w(L, "ffn_gate_inp_shexp.weight")
             if gi is not None:                                                # Qwen2-MoE: a sigmoid gate on the shared expert
-                sg = _sigmoid(h @ gi.reshape(-1)).astype(np.float32)
+                sg = _sigmoid(self.dot_input(h, self.tensor_name(L, "ffn_gate_inp_shexp.weight")) @ gi.reshape(-1)).astype(np.float32)
             out += sg[:, None] * so
             act = np.concatenate([act, sa], 1)
         if rec is not None:
@@ -1517,6 +1524,8 @@ class Model:
         resid = [x.astype(np.float16)]
         acts, heads, a_norm, m_norm, a_vec, m_vec, a_div, m_div = [], [], [], [], [], [], [], []
         for L in range(self.n_layer):
+            if getattr(rec, "layer_start", None):
+                rec.layer_start(L)
             x, act, hv, a_out, m_out, ad, md = self.block(L, x, pos, st, rec)
             if getattr(rec, "layer_done", None):
                 rec.layer_done(L)
@@ -1699,7 +1708,7 @@ class DeepSeek2(Model):
             k_nope = np.einsum("nc,hcd->nhd", c, self.w(L, "attn_k_b.weight"))     # attn_k_b: [heads, latent, nope]
             v = np.einsum("nc,hvc->nhv", c, self.w(L, "attn_v_b.weight"))
         else:
-            kv = (c @ self.w(L, "attn_kv_b.weight").T).reshape(n, H, self.nope + self.vd)
+            kv = (self.dot_input(c, self.tensor_name(L, "attn_kv_b.weight")) @ self.w(L, "attn_kv_b.weight").T).reshape(n, H, self.nope + self.vd)
             k_nope, v = kv[..., :self.nope], kv[..., self.nope:]
         q_pe, k_pe = self.rope(q[..., self.nope:], pos, L), self.rope(k_pe, pos, L)
         q = np.concatenate([q[..., :self.nope], q_pe], -1).astype(np.float32)
@@ -1859,12 +1868,12 @@ class Lfm(Model):
         o = self.attend(L, q.astype(np.float32), k.astype(np.float32), v, pos, st, rec)
         g = self.w(L, "attn_gate.weight")
         if g is not None:                                              # LFM3: one sigmoid gate per head
-            o = o * _sigmoid(h @ g.T)[:, :, None]
+            o = o * _sigmoid(self.dot_input(h, self.tensor_name(L, "attn_gate.weight")) @ g.T)[:, :, None]
         return self.lin(o.reshape(h.shape[0], -1), L, "attn_output"), o
 
     def shortconv(self, L, h, st):
         n, D, K = h.shape[0], self.D, self.l_cache
-        bcx = h @ self.w(L, "shortconv.in_proj.weight").T
+        bcx = self.dot_input(h, self.tensor_name(L, "shortconv.in_proj.weight")) @ self.w(L, "shortconv.in_proj.weight").T
         b, c, x = bcx[:, :D], bcx[:, D:2 * D], bcx[:, 2 * D:]
         bx = b * x
         S = st.L[L]
@@ -1873,7 +1882,7 @@ class Lfm(Model):
         wc = self.w(L, "shortconv.conv.weight")                        # [D, K]
         conv = sum(xin[j:j + n] * wc[:, j] for j in range(K))
         y = (c * conv).astype(np.float32)
-        return y @ self.w(L, "shortconv.out_proj.weight").T, y
+        return self.dot_input(y, self.tensor_name(L, "shortconv.out_proj.weight")) @ self.w(L, "shortconv.out_proj.weight").T, y
 
 
 def _gated_delta(q, k, v, beta, g, M0, C=64):
@@ -1991,10 +2000,10 @@ class SSM(Model):
 
     def mamba1(self, L, h, st):
         n, di, ds = h.shape[0], self.d_inner, self.d_state
-        xz = h @ self.w(L, "ssm_in.weight").T
+        xz = self.dot_input(h, self.tensor_name(L, "ssm_in.weight")) @ self.w(L, "ssm_in.weight").T
         x, z = xz[:, :di], xz[:, di:]
         x = self._conv(L, x, st)
-        xdb = x @ self.w(L, "ssm_x.weight").T
+        xdb = self.dot_input(x, self.tensor_name(L, "ssm_x.weight")) @ self.w(L, "ssm_x.weight").T
         r = xdb.shape[1] - 2 * ds
         dt, B, C = xdb[:, :r], xdb[:, r:r + ds], xdb[:, r + ds:]
         for nm, val in (("ssm_dt_norm", "dt"), ("ssm_b_norm", "B"), ("ssm_c_norm", "C")):
@@ -2003,7 +2012,7 @@ class SSM(Model):
                 v = {"dt": dt, "B": B, "C": C}[val]
                 v = _rms(v, wn, self.eps)
                 dt, B, C = (v, B, C) if val == "dt" else (dt, v, C) if val == "B" else (dt, B, v)
-        dt = _softplus_ggml(dt @ self.w(L, "ssm_dt.weight").T + self.w(L, "ssm_dt.bias"))
+        dt = _softplus_ggml(self.dot_input(dt, self.tensor_name(L, "ssm_dt.weight")) @ self.w(L, "ssm_dt.weight").T + self.w(L, "ssm_dt.bias"))
         A, Dk = self.w(L, "ssm_a"), self.w(L, "ssm_d")                   # A: [di, ds] (negative)
         S = st.L[L]
         s = S.get("ssm", np.zeros((di, ds), np.float32))
@@ -2013,14 +2022,14 @@ class SSM(Model):
             y[t] = s @ C[t]
         S["ssm"] = s
         y = (y + x * Dk) * _silu(z)
-        return y @ self.w(L, "ssm_out.weight").T, y.reshape(n, 1, di)
+        return self.dot_input(y, self.tensor_name(L, "ssm_out.weight")) @ self.w(L, "ssm_out.weight").T, y.reshape(n, 1, di)
 
     def mamba2(self, L, h, st):
         n, di, ds, G = h.shape[0], self.d_inner, self.d_state, self.n_group
         A, Dk = self.w(L, "ssm_a").reshape(-1), self.w(L, "ssm_d").reshape(-1)   # one decay and one skip per head
         H = A.shape[0]
         hd = di // H
-        zxbcdt = h @ self.w(L, "ssm_in.weight").T
+        zxbcdt = self.dot_input(h, self.tensor_name(L, "ssm_in.weight")) @ self.w(L, "ssm_in.weight").T
         z, xbc, dt = zxbcdt[:, :di], zxbcdt[:, di:di + di + 2 * G * ds], zxbcdt[:, di + di + 2 * G * ds:]
         xbc = self._conv(L, xbc, st)
         x = xbc[:, :di].reshape(n, H, hd)
@@ -2039,7 +2048,7 @@ class SSM(Model):
         y = y + x * Dk[:, None]
         y = (y.reshape(n, di) * _silu(z)).reshape(n, G, di // G)
         y = _rms(y, self.w(L, "ssm_norm.weight").reshape(G, di // G), self.eps).reshape(n, di).astype(np.float32)
-        return y @ self.w(L, "ssm_out.weight").T, y.reshape(n, H, hd)
+        return self.dot_input(y, self.tensor_name(L, "ssm_out.weight")) @ self.w(L, "ssm_out.weight").T, y.reshape(n, H, hd)
 
 
 class Jamba(SSM):
@@ -2365,6 +2374,8 @@ class Gemma3n(Model):
         acts, heads, a_norm, m_norm, a_vec, m_vec = [], [], [], [], [], []
         one = np.ones(n, np.float32)
         for L in range(Lc):
+            if getattr(rec, "layer_start", None):
+                rec.layer_start(L)
             w = lambda nm: self.w(L, nm)
             # AltUp predict
             mod = self._router(L, X[a])
@@ -2535,6 +2546,8 @@ class StreamModel(Model):
         resid = [self.read_head(X).astype(np.float16)]
         acts, heads, a_vec, m_vec, a_norm, m_norm = [], [], [], [], [], []
         for L in range(self.n_layer):
+            if getattr(rec, "layer_start", None):
+                rec.layer_start(L)
             X, act, hv, a, m = self.stream_layer(L, X, pos, st, rec)
             if getattr(rec, "layer_done", None):
                 rec.layer_done(L)
@@ -2772,10 +2785,12 @@ class Qwen35(Model):
         return super().mixer(L, h, pos, st, rec) if self.full[L] else self._linear(L, h, st)
 
     def _qkv_z(self, L, h):
-        return h @ self.w(L, "attn_qkv.weight").T, h @ self.w(L, "attn_gate.weight").T
+        return (self.dot_input(h, self.tensor_name(L, "attn_qkv.weight")) @ self.w(L, "attn_qkv.weight").T,
+                self.dot_input(h, self.tensor_name(L, "attn_gate.weight")) @ self.w(L, "attn_gate.weight").T)
 
     def _beta_alpha(self, L, h):
-        return h @ self.w(L, "ssm_beta.weight").T, h @ self.w(L, "ssm_alpha.weight").T
+        return (self.dot_input(h, self.tensor_name(L, "ssm_beta.weight")) @ self.w(L, "ssm_beta.weight").T,
+                self.dot_input(h, self.tensor_name(L, "ssm_alpha.weight")) @ self.w(L, "ssm_alpha.weight").T)
 
     def z_gate(self, z):
         return _silu(z)
@@ -2807,7 +2822,7 @@ class Qwen35(Model):
         out, M = _gated_delta(q, k, v, beta, gdec, M)
         S["S"] = M
         o = _rms(out, self.w(L, "ssm_norm.weight"), self.eps) * self.z_gate(z)
-        return o.reshape(n, nv * dv) @ self.w(L, "ssm_out.weight").T, o
+        return self.dot_input(o.reshape(n, nv * dv), self.tensor_name(L, "ssm_out.weight")) @ self.w(L, "ssm_out.weight").T, o
 
 
 class Qwen35Moe(Qwen35):
@@ -3256,6 +3271,8 @@ class Inkling2(Model):
         acts, heads, a_vec, m_vec, a_norm, m_norm = [], [], [], [], [], []
         start_x = start_blocks = bank = bank_out = None
         for L in range(self.n_layer):
+            if getattr(rec, "layer_start", None):
+                rec.layer_start(L)
             turn = self.turn[L]
             if self.phys[L] == self.loop_start and self.turn[-1] == 0 and max(self.turn) > 0:
                 if turn == 0:                                             # remember where the loop begins
@@ -3524,14 +3541,20 @@ def load_file(path, log=lambda m: None, lowmem_budget=None):
     lowmem_budget (bytes): use the low-memory mode with this cache size instead of loading everything."""
     reader = core.open_gguf(Path(path))[0]          # split files, large vocabularies and the newer weight formats
     meta = {k: core.json_safe(v) for k, v in core.read_metadata(reader).items()}
+    return build_file_model(reader, meta, lowmem_budget), make_tokenizer(meta), meta
+
+
+def build_file_model(reader, meta, lowmem_budget=None, *, retain_cache=False):
+    """Build from a GGUF header already opened by the Study tab or file loader."""
     if lowmem_budget is not None:
         ot = {t.name: t for t in reader.tensors}
-        T = LazyWeights(ot, list(ot), {n: _natural_shape(t) for n, t in ot.items()}, budget=lowmem_budget)
+        T = LazyWeights(ot, list(ot), {n: _natural_shape(t) for n, t in ot.items()}, budget=lowmem_budget,
+                        retain_cache=retain_cache)
         T._reader = reader
     else:
         T = {t.name: np.ascontiguousarray(core.full_tensor(t), dtype=np.float32) for t in reader.tensors}
         T = {n: a.reshape(_unpadded(a.shape)) for n, a in T.items()}
-    return build(T, meta), make_tokenizer(meta), meta
+    return build(T, meta)
 
 
 # ============================================================== loaded model cache

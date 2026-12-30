@@ -329,26 +329,43 @@ STUDY_TABS.push({ id: "settings", label: "Settings", show(box) {
 function stScore(r) {
   if (!r) return "";
   const p = v => v == null ? "—" : (100 * v).toFixed(2) + "%";
+  const sci = v => v == null ? "—" : Number(v).toExponential(2);
   const difference = r.difference == null ? "unavailable" : (100 * r.difference).toFixed(3) + " percentage points";
   const checked = r.probability_positions ?? r.positions;
-  return `<div class="card st-score"><h2>Score against llama.cpp</h2>
+  const isPt = r.mode === "pytorch";
+  const refName = r.reference_backend || "llama.cpp";
+  const ptChecks = isPt ? `<p class="desc mono" style="margin:6px 0">
+      FP32 max logit diff vs trace_core: <b>${sci(r.fp32_max_logit_diff)}</b> ·
+      KV-cache diff: <b>${sci(r.kv_cache_max_diff)}</b> ·
+      SDPA vs eager: <b>${sci(r.sdpa_vs_eager_max_diff)}</b> ·
+      Batch padding: <b>${sci(r.batch_padding_max_diff)}</b> ·
+      Autograd + checkpointing: <span class="badge ${r.autograd_ok ? "ok" : "warn"}">${r.autograd_ok ? "PASS" : "FAIL"}</span></p>` : "";
+  return `<div class="card st-score"><h2>${isPt ? `Native PyTorch verification (vs ${esc(refName)})` : "NumPy score against llama.cpp"}</h2>
     <p><b>${r.agreement}%</b> next-token agreement · ${r.matches ?? Math.round(r.positions * r.agreement / 100)} / ${r.positions}
       <span class="badge ${r.passed ? "ok" : "warn"}">${r.passed ? "Target met on this run" : "Benchmark criteria unmet"}</span></p>
+    ${ptChecks}
     <p class="desc">Token IDs matched on ${r.tokenizer} prompts. Mean probability gap ${difference} across ${checked}/${r.positions} positions with aligned reference probabilities.
       Both programs advance one token at a time along the same continuation. The target requires 95% agreement, identical tokenization and a mean gap of at most two points on at least 95% of the positions.</p>
-    <div class="st-scroll"><table class="t"><thead><tr><th>Prompt / step</th><th>llama.cpp</th><th>Probability</th><th>This program</th><th>Probability</th></tr></thead><tbody>
+    <div class="st-scroll"><table class="t"><thead><tr><th>Prompt / step</th><th>${esc(refName)}</th><th>Probability</th><th>This program</th><th>Probability</th></tr></thead><tbody>
     ${r.rows.map(x => `<tr><td class="muted">${esc(x.text)} · ${x.step}</td><td class="mono" title="Token ID ${x.llama_id}">${esc(JSON.stringify(x.llama))}</td><td class="mono">${p(x.p_llama)}</td>
       <td class="mono" title="Token ID ${x.ours_id}">${esc(JSON.stringify(x.ours))} ${x.same ? "" : `<span class="badge warn">differs</span>`}</td><td class="mono">${p(x.p_ours)}</td></tr>`).join("")}</tbody></table></div></div>`;
 }
 
 STUDY_TABS.push({ id: "code", label: "Code", show(box) {
   const c = ST.o.code;
+  const pt = c.pytorch || { supported: false, reason: "" };
+  const desc = pt.supported
+    ? "Generate a dedicated, Hugging Face–compatible Native PyTorch nn.Module (model_pytorch.py or multi-file .zip package) with split-half RoPE un-permutation, SDPA/eager attention, batching, streaming, autograd & gradient checkpointing — or a lightweight NumPy / llama.cpp runner."
+    : (c.supported
+        ? "The standalone NumPy implementation needs the original GGUF. " + (pt.reason ? esc(pt.reason) : "")
+        : esc(c.reason) + " You can generate a runner and tensor inventory for an installed llama.cpp backend that supports this architecture.");
   box.innerHTML = `<div class="card"><h2>Program from this file</h2>
-      <p class="desc">${c.supported
-        ? "The standalone NumPy implementation needs the original GGUF. Its header lists the tokenizer, the model operations and the tensors. Chat templates use Jinja2."
-        : esc(c.reason) + " You can generate a runner and tensor inventory for an installed llama.cpp backend that supports this architecture."}</p>
-      <div class="row">${c.supported ? '<button class="primary" id="stGen">Generate model.py</button><button id="stRun">Score against llama.cpp</button>' : ""}
+      <p class="desc">${desc}</p>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        ${pt.supported ? '<button class="primary" id="stGenPt">Generate PyTorch (model_pytorch.py)</button><button id="stZipPt">Download HF package (.zip)</button><button id="stRunPt">Verify &amp; Score PyTorch</button>' : ""}
+        ${c.supported ? `<button ${pt.supported ? "" : 'class="primary" '}id="stGen">Generate NumPy (model.py)</button><button id="stRun">Score NumPy vs llama.cpp</button>` : ""}
         <button id="stGenNative">Generate local llama.cpp runner</button></div></div>
+    <div id="stScorePtBox">${stScore(ST.o.score_pytorch)}</div>
     <div id="stScoreBox">${stScore(ST.o.score)}</div><div id="stCodeBox"></div>`;
   const show = r => {
     const el = box.querySelector("#stCodeBox");
@@ -368,12 +385,47 @@ STUDY_TABS.push({ id: "code", label: "Code", show(box) {
     } catch (e) { toast(e.message, true); }
   };
   box.querySelector("#stGenNative").onclick = () => generate("native");
+  if (pt.supported) {
+    box.querySelector("#stGenPt").onclick = () => generate("pytorch");
+    box.querySelector("#stZipPt").onclick = async () => {
+      try {
+        const res = await fetch("/api/study/code/package", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: ST.path }),
+        });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j.error || `HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get("Content-Disposition") || "";
+        const m = cd.match(/filename="([^"]+)"/);
+        const fname = m ? m[1] : "model_pytorch_package.zip";
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = fname;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch (e) { toast(e.message, true); }
+    };
+    box.querySelector("#stRunPt").onclick = async () => {
+      const path = ST.path;
+      try {
+        const r = await runTask("Verifying & scoring Native PyTorch program…", "/api/study/code/score", { path, mode: "pytorch" });
+        if (ST.path !== path) return;
+        ST.o.score_pytorch = r;
+        const el = box.querySelector("#stScorePtBox");
+        if (el) el.innerHTML = stScore(r);
+      } catch (e) { toast(e.message, true); }
+    };
+  }
   if (!c.supported) return;
   box.querySelector("#stGen").onclick = () => generate("numpy");
   box.querySelector("#stRun").onclick = async () => {
     const path = ST.path;
     try {
-      const r = await runTask("Scoring the generated program against llama.cpp…", "/api/study/code/score", { path });
+      const r = await runTask("Scoring the generated NumPy program against llama.cpp…", "/api/study/code/score", { path, mode: "numpy" });
       if (ST.path !== path) return;
       ST.o.score = r; const el = box.querySelector("#stScoreBox"); if (el) el.innerHTML = stScore(r);
     } catch (e) { toast(e.message, true); }

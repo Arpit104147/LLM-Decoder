@@ -765,3 +765,37 @@ def score(path, code, log=lambda m: None, cancel=None, prompts=None, n_new=None,
                       and difference <= PASS_DIFFERENCE and same_tokens == len(cases),
             "rows": rows, "llama_cpp": str(exe), "mode": "incremental", "cpu_dot": cpu_dot,
             "benchmark": benchmark_stamp(path, code)}
+
+
+# ---------------------------------------------------------------- native PyTorch code generator
+
+def pytorch_supported(path):
+    import codegen_pytorch as cgp
+    return cgp.pytorch_supported(path)
+
+
+def generate_pytorch(path):
+    import codegen_pytorch as cgp
+    return cgp.generate_pytorch(path)
+
+
+def generate_pytorch_package(path):
+    import codegen_pytorch as cgp
+    return cgp.generate_pytorch_package(path)
+
+
+def generate_pytorch_zip(path):
+    import codegen_pytorch as cgp
+    return cgp.generate_pytorch_zip(path)
+
+
+def pytorch_benchmark_stamp(path, code):
+    import codegen_pytorch as cgp
+    return cgp.pytorch_benchmark_stamp(path, code)
+
+
+def score_pytorch(path, code=None, log=lambda m: None, cancel=None, prompts=None, n_new=None, server=None, *,
+                  require_llama_cpp=False):
+    import codegen_pytorch as cgp
+    return cgp.score_pytorch(path, code, log=log, cancel=cancel, prompts=prompts, n_new=n_new, server=server,
+                             require_llama_cpp=require_llama_cpp)

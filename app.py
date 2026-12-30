@@ -17,8 +17,12 @@ import uuid
 import webbrowser
 from pathlib import Path
 
+# Small decode batches are usually memory-bandwidth limited. Leave cores
+# available for the browser and honor explicit workstation settings.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", str(min(4, os.cpu_count() or 1)))
+
 import numpy as np
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
 import gguf_core as core
 import inspect_core as ic
@@ -88,14 +92,22 @@ def start_job(fn, *args, stream=False, title=None, stoppable=None, **kwargs):
         JOBS.pop(old, None)                             # results can be large (a whole test, a chat's trace summary)
         CANCEL.pop(old, None)
     jid = uuid.uuid4().hex[:10]
-    job = JOBS[jid] = {"status": "running", "log": [], "result": None, "error": None, "stream": []}
+    updates = threading.Condition()
+    job = JOBS[jid] = {"status": "running", "log": [], "result": None, "error": None, "stream": [],
+                       "_updates": updates}
     CANCEL[jid] = threading.Event()
+
+    def append(key, item):
+        with updates:
+            job[key].append(item)
+            updates.notify_all()
+
     try:
         takes_cancel = "cancel" in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         takes_cancel = False
     if stream:
-        kwargs.update(emit=job["stream"].append)
+        kwargs.update(emit=lambda item: append("stream", item))
     if stream or takes_cancel:
         kwargs.update(cancel=CANCEL[jid])
     job["stoppable"] = bool(stream or takes_cancel or getattr(fn, "__name__", "") in STOPPABLE) if stoppable is None else bool(stoppable)
@@ -105,19 +117,20 @@ def start_job(fn, *args, stream=False, title=None, stoppable=None, **kwargs):
 
     def run():
         tc.set_stop_flag(CANCEL[jid])
+        result, error = None, None
         try:
-            job["result"] = fn(*args, log=lambda m: job["log"].append(str(m)), **kwargs)
-            job["status"] = "done"
+            result = fn(*args, log=lambda m: append("log", str(m)), **kwargs)
         except tc.Stopped:
-            job["error"] = "Stopped"
-            job["status"] = "error"
+            error = "Stopped"
         except Exception as e:
-            job["error"] = str(e)
-            job["status"] = "error"
+            error = str(e) or type(e).__name__
         finally:
             tc.set_stop_flag(None)
-            RUNNING.clear()
-            BUSY.release()
+            with updates:
+                job.update(result=result, error=error, status="error" if error else "done")
+                RUNNING.clear()
+                BUSY.release()
+                updates.notify_all()
 
     threading.Thread(target=run, daemon=True).start()
     return jid
@@ -157,8 +170,38 @@ def job_current():
 def job_status(jid):
     job = JOBS.get(jid) or abort(404)
     since, ssince = int(request.args.get("since", 0)), int(request.args.get("ssince", 0))
-    return jsonify({**job, "log": job["log"][since:], "log_len": len(job["log"]),
-                    "stream": job["stream"][ssince:], "stream_len": len(job["stream"])})
+    with job["_updates"]:
+        info = {k: v for k, v in job.items() if k != "_updates"}
+        info.update(log=job["log"][since:], log_len=len(job["log"]),
+                    stream=job["stream"][ssince:], stream_len=len(job["stream"]))
+    return jsonify(info)
+
+
+@app.get("/api/jobs/<jid>/events")
+def job_events(jid):
+    """Send worker events once as they arrive, with no browser replay delay."""
+    job = JOBS.get(jid) or abort(404)
+    updates = job["_updates"]
+
+    def generate():
+        seen = log_seen = 0
+        while True:
+            with updates:
+                updates.wait_for(lambda: (job["status"] != "running" or len(job["stream"]) > seen
+                                          or len(job["log"]) > log_seen), timeout=10)
+                events, logs = job["stream"][seen:], job["log"][log_seen:]
+                seen += len(events)
+                log_seen += len(logs)
+                status = job["status"]
+                packet = {"stream": events, "log": logs, "status": status}
+                if status != "running":
+                    packet.update(result=job["result"], error=job["error"])
+            yield json.dumps(packet) + "\n"
+            if status != "running":
+                return
+
+    return Response(generate(), mimetype="application/x-ndjson",
+                    headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/jobs/<jid>/cancel")
@@ -260,13 +303,22 @@ def study_models():
 def study_open():
     path = body().get("path")
     o = sc.overview(path)
-    o["code"] = cg.supported(path)
-    saved = study_dir(path) / "score.json"
+    o["code"] = {**cg.supported(path), "pytorch": cg.pytorch_supported(path)}
+    sdir = study_dir(path)
+    saved = sdir / "score.json"
     if o["code"]["supported"] and saved.is_file():
         try:
             r = json.loads(saved.read_text(encoding="utf-8"))
             if r.get("benchmark") == cg.benchmark_stamp(path, cg.generate(path)):
                 o["score"] = r
+        except (OSError, ValueError):
+            pass
+    saved_pt = sdir / "score_pytorch.json"
+    if o["code"]["pytorch"]["supported"] and saved_pt.is_file():
+        try:
+            rpt = json.loads(saved_pt.read_text(encoding="utf-8"))
+            if rpt.get("benchmark") == cg.pytorch_benchmark_stamp(path, cg.generate_pytorch(path)):
+                o["score_pytorch"] = rpt
         except (OSError, ValueError):
             pass
     return jsonify({"overview": o, "pipeline": sc.pipeline(path)})
@@ -316,8 +368,12 @@ def study_path():
     ok = sc.engine_support(sc.open_model(path))
     if not ok["supported"]:
         return err(ok["reason"])
-    steps = max(1, min(8, int(b.get("tokens", 4))))
-    return job_response(start_job(sc.live_path, path, text, steps, stream=True, title="following the model's token path"))
+    mode = b.get("mode", "chat")
+    if mode not in ("chat", "completion"):
+        return err("Choose Chat or Continue text.")
+    steps = max(1, min(64, int(b.get("tokens", 32))))
+    return job_response(start_job(sc.live_path, path, text, steps, mode=mode, stream=True,
+                                  title="following the model's token path"))
 
 
 @app.post("/api/study/path/probe")
@@ -336,9 +392,14 @@ def study_export_original():
                                   title="copying the original GGUF files"))
 
 
-def write_code(path, native=False):
-    code = cg.generate_native(path) if native else cg.generate(path)
-    f = study_dir(path) / ("model_llama_cpp.py" if native else "model.py")
+def write_code(path, mode="numpy"):
+    if mode == "pytorch":
+        code, fname = cg.generate_pytorch(path), "model_pytorch.py"
+    elif mode == "native":
+        code, fname = cg.generate_native(path), "model_llama_cpp.py"
+    else:
+        code, fname = cg.generate(path), "model.py"
+    f = study_dir(path) / fname
     f.parent.mkdir(parents=True, exist_ok=True)
     write_study_file(f, code)
     return code, f
@@ -356,26 +417,58 @@ def write_study_file(path, contents):
 @app.post("/api/study/code")
 def study_code():
     b = body()
-    code, f = write_code(b.get("path"), native=b.get("mode") == "native")
-    return jsonify({"code": code, "file": str(f), "lines": len(code.splitlines())})
+    mode = b.get("mode") or "numpy"
+    if mode not in ("pytorch", "numpy", "native"):
+        return err("Unknown code mode; choose pytorch, numpy, or native.")
+    code, f = write_code(b.get("path"), mode=mode)
+    return jsonify({"code": code, "file": str(f), "lines": len(code.splitlines()), "mode": mode})
 
 
-def score_code(path, log=print, cancel=None):
+@app.post("/api/study/code/package")
+def study_code_package():
+    b = body()
+    path = b.get("path")
+    ok = cg.pytorch_supported(path)
+    if not ok["supported"]:
+        return err(ok["reason"])
+    data = cg.generate_pytorch_zip(path)
+    stem = Path(sc.open_model(path)["path"]).stem + "_pytorch"
+    out = study_dir(path) / f"{stem}.zip"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    return Response(
+        data,
+        mimetype="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{stem}.zip"'},
+    )
+
+
+def score_code(path, mode="numpy", log=print, cancel=None):
     tc.unload()
-    code, f = write_code(path)
-    r = cg.score(path, code, log=log, cancel=cancel)
+    code, f = write_code(path, mode=mode)
+    if mode == "pytorch":
+        r = cg.score_pytorch(path, code, log=log, cancel=cancel)
+        score_file = f.parent / "score_pytorch.json"
+    else:
+        r = cg.score(path, code, log=log, cancel=cancel)
+        score_file = f.parent / "score.json"
     r.update(path=sc.open_model(path)["path"], scored_at=time.strftime("%Y-%m-%d %H:%M"))
-    write_study_file(f.parent / "score.json", json.dumps(r, allow_nan=False))
+    write_study_file(score_file, json.dumps(r, allow_nan=False))
     return r
 
 
 @app.post("/api/study/code/score")
 def study_code_score():
-    path = body().get("path")
-    ok = cg.supported(path)
+    b = body()
+    path = b.get("path")
+    mode = b.get("mode") or "numpy"
+    if mode not in ("pytorch", "numpy"):
+        return err("Choose pytorch or numpy mode to score.")
+    ok = cg.pytorch_supported(path) if mode == "pytorch" else cg.supported(path)
     if not ok["supported"]:
         return err(ok["reason"])
-    return job_response(start_job(score_code, path, title="scoring the generated code against llama.cpp",
+    label = "native PyTorch" if mode == "pytorch" else "NumPy"
+    return job_response(start_job(score_code, path, mode, title=f"scoring the generated {label} code",
                                   stoppable=True))
 
 

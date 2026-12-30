@@ -13,6 +13,7 @@ import math
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -480,7 +481,7 @@ def tokenizer_info(m):
     return {"model": kind, "pre": meta.get("tokenizer.ggml.pre"), "vocab": len(toks),
             "merges": len(meta.get("tokenizer.ggml.merges") or []), "special": special[:24], "n_special": len(special),
             "how": how, "bos": meta.get("tokenizer.ggml.bos_token_id"), "eos": meta.get("tokenizer.ggml.eos_token_id"),
-            "adds_bos": bool(meta.get("tokenizer.ggml.add_bos_token")),
+            "adds_bos": bool(meta.get("tokenizer.ggml.add_bos_token")), "has_chat_template": bool(meta.get("tokenizer.chat_template")),
             "pattern": tc.PRE_RULES.get(meta.get("tokenizer.ggml.pre")) if kind == "gpt2" else None}
 
 
@@ -590,10 +591,8 @@ def ngram(path, text):
 
 # ---------------------------------------------------------------- real numbers for the film
 
-def _film_input(m, text, tok=None):
-    tok = tok if tok is not None else get_tokenizer(m)
-    ids = [int(i) for i in tc.prompt_ids(tok, str(text)[:300])[:24]]
-    tokens = [{"id": i, "text": tok.piece(i)} for i in ids]
+def _path_tokens(m, tok, ids):
+    tokens = [{"id": i, "text": tok.piece(i), "control": tok.types[i] == 3} for i in ids]
     gram = None
     if m["meta"].get("general.architecture") == "qwen4exp" and m["meta"].get("qwen4exp.ple.layer_multipliers"):
         h = ngram_settings(m["meta"])
@@ -602,6 +601,13 @@ def _film_input(m, text, tok=None):
             prev = [ids[j] if j >= 0 else None for j in range(pos - h["n"] + 1, pos)]
             rows, groups = ple_rows(h, i, prev)
             gram.append({"rows": rows, "words": [tok.piece(t) for t in groups[-1]["tokens"]]})
+    return tokens, gram
+
+
+def _film_input(m, text, tok=None):
+    tok = tok if tok is not None else get_tokenizer(m)
+    ids = [int(i) for i in tc.prompt_ids(tok, str(text)[:300])[:24]]
+    tokens, gram = _path_tokens(m, tok, ids)
     return ids, tokens, gram
 
 
@@ -712,7 +718,7 @@ def film_values(path, text, log=lambda m: None, cancel=None):
 
 
 class _LiveRecorder(tc.Recorder):
-    """Publish a visit only after its real layer operation has completed."""
+    """Publish layer starts and measured results from the real forward pass."""
     def __init__(self, physical, position, count, emit, cancel):
         super().__init__()
         self.physical, self.visit_count = physical, {}
@@ -720,20 +726,27 @@ class _LiveRecorder(tc.Recorder):
         self.resid = None
 
     def add(self, key, arr):
-        if key.startswith(("attn", "moe")):
+        if key.endswith(("_i", "_w", "_ids")) and key.startswith(("attn", "moe")):
             super().add(key, arr)
         elif key == "resid":
             self.resid = arr
 
-    def layer_done(self, L):
+    def layer_start(self, L):
         if self.cancel is not None and self.cancel.is_set():
             raise tc.Stopped("Stopped")
+        self.emit({"event": "layer_start", "layer": self.physical[L], "index": L,
+                   "pass": self.visit_count.get(self.physical[L], 0) + 1})
+
+    def layer_done(self, L):
         layer = self.physical[L]
         visit = self.visit_count[layer] = self.visit_count.get(layer, 0) + 1
         points = []
         experts = self.cols.get(f"moe{L}_ids")
         mix = self.cols.get(f"moe{L}_w")
         keys, weights = self.cols.get(f"attn{L}_i"), self.cols.get(f"attn{L}_w")
+        if experts is None and keys is None:
+            self.emit({"event": "layer", "layer": layer, "pass": visit, "index": L, "points": []})
+            return
         for i in range(self.count):
             item = {"position": self.position + i}
             if experts and mix:
@@ -757,29 +770,68 @@ def _predictions(probabilities, tok):
              "kind": tc.token_kind(tok.piece(int(i)), tok.types[i])} for i in best]
 
 
-def live_path(path, text, max_new=4, log=print, emit=None, cancel=None):
-    """A short real text continuation, with layer visits streamed from the local forward pass."""
+def _live_cache_budget():
+    """Budget unpacked weights from current memory, with room for transient arrays."""
+    gib = 1024 ** 3
+    ram = core.total_ram() or 8 * gib
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                return min(int(ram * 0.60), max(0, available - 3 * gib))
+    except (OSError, ValueError):
+        pass
+    return int(ram * 0.45)
+
+
+def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode="chat"):
+    """A local chat or continuation, with layer visits streamed from the forward pass."""
     emit = emit or (lambda _event: None)
+    started = time.monotonic()
     m = open_model(path)
     support = engine_support(m)
     if not support["supported"]:
         raise ValueError(support["reason"])
-    tc.unload()
-    log("Opening the original GGUF for a local model pass…")
-    model, tok, _ = tc.load_file(m["path"], lowmem_budget=int(0.4 * (core.total_ram() or 8e9)))
-    ids, tokens, gram = _film_input(m, text, tok)
+    if mode not in ("chat", "completion"):
+        raise ValueError("Choose Chat or Continue text.")
+    text = str(text)
+    if not text.strip():
+        raise ValueError("Enter a prompt with at least one token.")
+    tok = get_tokenizer(m)
+    chat = mode == "chat" and bool(m["meta"].get("tokenizer.chat_template"))
+    prompt = tc.render_chat(m["meta"], [{"role": "user", "content": text}], thinking=False) if chat else text
+    ids = [int(i) for i in tc.prompt_ids(tok, prompt)]
     if not ids:
         raise ValueError("Enter a prompt with at least one token.")
+    if len(ids) > 256:
+        raise ValueError(f"The formatted prompt has {len(ids)} tokens. Shorten it to at most 256 tokens.")
+    tokens, gram = _path_tokens(m, tok, ids)
+    emit({"event": "prompt", "tokens": tokens, "ngram": gram, "mode": "chat" if chat else "completion"})
+    tc.unload()
+    budget = _live_cache_budget()
+    dense = not any("_exps." in name for name in m["tensors"])
+    emit({"event": "loading"})
+    log(f"Opening the original GGUF with up to {budget / 1024 ** 3:.1f} GiB for unpacked weights…")
+    model = tc.build_file_model(m["reader"], m["meta"], budget, retain_cache=dense)
     physical = getattr(model, "phys", list(range(model.n_layer)))
     st = tc.State(model.n_layer)
     generated, residuals = [], []
-    emit({"event": "prompt", "tokens": tokens, "ngram": gram, "visits": model.n_layer})
+    stop_reason = "limit"
     for step in range(max_new):
         if cancel is not None and cancel.is_set():
-            raise tc.Stopped("Stopped")
-        emit({"event": "forward", "start": st.pos, "count": len(ids), "step": step})
+            stop_reason = "cancelled"
+            break
+        emit({"event": "forward", "start": st.pos, "count": len(ids), "step": step,
+              "visits": model.n_layer, "limit": max_new})
         rec = _LiveRecorder(physical, st.pos, len(ids), emit, cancel)
-        logits = model.logits(model.forward(ids, st, rec)[-1:])[0].astype(np.float64)
+        try:
+            hidden = model.forward(ids, st, rec)
+            tc.check_stop()
+        except tc.Stopped:
+            stop_reason = "cancelled"
+            break
+        emit({"event": "output"})
+        logits = model.logits(hidden[-1:])[0].astype(np.float64)
         if np.isnan(logits).any() or np.isposinf(logits).any() or not np.isfinite(logits).any():
             raise ValueError("The model produced invalid logits.")
         prob = np.exp(logits - logits.max())
@@ -792,17 +844,18 @@ def live_path(path, text, max_new=4, log=print, emit=None, cancel=None):
         if not stop:
             generated.append(token)
         emit({"event": "prediction", "position": st.pos - 1, "stop": bool(stop),
-              "candidates": candidates,
-              "reply": tok.decode(generated)})
+              "candidates": candidates, "next_position": st.pos,
+              "reply": tok.decode(generated, final=False)})
         if stop:
+            stop_reason = "eos"
             break
         ids = [token]
     key = uuid.uuid4().hex
     _LIVE_PROBES.clear()
     if residuals:
         _LIVE_PROBES[key] = (m["stamp"], physical, np.concatenate(residuals, axis=0))
-    return {"reply": tok.decode(generated), "prompt_tokens": len(tokens), "generated_tokens": len(generated),
-            "probe": key if residuals else None}
+    return {"reply": tok.decode(generated, final=False), "prompt_tokens": len(tokens), "generated_tokens": len(generated),
+            "probe": key if residuals else None, "stop_reason": stop_reason, "seconds": round(time.monotonic() - started, 2)}
 
 
 def live_probe(path, key, token_pos, layer, visit, log=print, cancel=None):

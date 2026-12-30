@@ -5,6 +5,7 @@ server's endpoints, on tiny models written here.
     python tests/test_study.py
 """
 import json
+import threading
 import sys
 from pathlib import Path
 
@@ -172,6 +173,9 @@ def main():
     route = [e for e in events if e["event"] == "layer"]
     check([e["layer"] for e in route] == [0, 1, 2, 3] and route[0]["points"][-1]["experts"],
           "live graph visits real layers and reports the chosen experts")
+    starts = [e for e in events if e["event"] == "layer_start"]
+    check([e["layer"] for e in starts] == [0, 1, 2, 3] and events.index(starts[0]) < events.index(route[0]),
+          "a live layer highlights before its recorded measurements arrive")
     pred = sc.live_probe(path, live["probe"], len(events[0]["tokens"]) - 1, 3, 1, log=lambda _: None)
     check(pred["candidates"][0]["id"] == events[-1]["candidates"][0]["id"], "last layer probe agrees with the output head")
     copy = sc.export_original(path, log=lambda _: None)
@@ -179,6 +183,11 @@ def main():
     check(isinstance(c.get("/api/study/models").json, list), "list of models on this computer")
     ngram_checks(post)
     film_checks()
+    stop = threading.Event()
+    stopped = sc.live_path(path, "one tree", max_new=8, cancel=stop, log=lambda _: None,
+                           emit=lambda e: stop.set() if e["event"] == "prediction" else None)
+    check(stopped["stop_reason"] == "cancelled" and stopped["generated_tokens"] == 1 and stopped["probe"],
+          "stopping returns the partial reply and the completed layer states")
     print(f"\n{ok} passed, {fail} failed")
     sys.exit(1 if fail else 0)
 

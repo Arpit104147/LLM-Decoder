@@ -73,6 +73,11 @@ button.st-tok.on { outline: 2px solid var(--accent); }
 .arch-node.arch-active > rect:first-of-type, .arch-phase.arch-active > rect {
   stroke: #7effe8; fill: #244b4b; stroke-width: 2;
 }
+.arch-node.arch-complete:not(.arch-active) > rect:first-of-type { fill: #1c353d; }
+.arch-progress { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.arch-progress[hidden] { display: none; }
+.arch-progress progress { flex: 1; accent-color: var(--accent); }
+.arch-control-token { opacity: .72; }
 @media (prefers-reduced-motion: reduce) {
   .arch-node > rect:first-of-type, .arch-phase > rect { transition: none; }
 }

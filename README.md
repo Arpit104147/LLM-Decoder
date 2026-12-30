@@ -82,10 +82,10 @@ in each workspace).
 
 Open **Study a model** to read a GGUF directly. The app uses the model file and its local runtimes for the following tools.
 
-- **Architecture** draws the layer map and exports it as SVG. **Run live** advances the diagram on actual layer-completion events. After a run, select a token, layer and pass to project its recorded state through the output head. The final head still makes the generation decision.
+- **Architecture** draws the layer map and exports it as SVG. **Chat** formats the input with the GGUF’s conversation template. **Continue text** extends the prompt directly. **Run live** streams the actual layer starts, completed visits and generated tokens as they happen. Dense models keep unpacked weights across reply tokens within the available-memory budget. After a run, select a token, layer and pass to project its recorded state through the output head.
 - **Film** animates the file-derived route. **Every layer in order** expands known repeated blocks, and **Measure token flow** adds actual attention targets, expert choices, neuron activations and next-token predictions on supported text models.
 - **Layers & data** lists every inventoried tensor, including its shard and byte offset. Browse any expert slice, row or column. Unknown GGML encodings still appear in the inventory with their byte spans. Spans can include alignment padding.
-- **Code** produces a standalone NumPy implementation for supported architectures or a runner for your installed llama.cpp. The score compares token IDs and probabilities on identical prefixes while advancing one token at a time. It measures agreement for the specific file and reference backend used in the run.
+- **Code** produces a dedicated, Hugging Face–compatible Native PyTorch module (`model_pytorch.py` or multi-file `.zip` package with `modeling.py`, `gguf_loader.py`, `tokenizer.py`, and `generate.py`) for Tier-1 dense transformer families, alongside the standalone NumPy implementation and a runner for your installed llama.cpp. Scoring verifies FP32 parity against `trace_core`, KV-cache/SDPA/batching/autograd self-checks, and (when available) agreement with llama.cpp on identical prefixes.
 - **Export original files** makes a local copy of the original GGUF shards and selected companion files. Workspace exports separately apply your edits. The export verifies the emitted tensor names, shapes, formats and sizes before replacing an existing output.
 
 ### Chat & trace: how it works and its limits
