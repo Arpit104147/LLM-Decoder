@@ -188,6 +188,49 @@ def main():
                            emit=lambda e: stop.set() if e["event"] == "prediction" else None)
     check(stopped["stop_reason"] == "cancelled" and stopped["generated_tokens"] == 1 and stopped["probe"],
           "stopping returns the partial reply and the completed layer states")
+
+    # Architecture tab output completeness: max_new=4 metadata, UTF-8 final=True flush, higher token limit,
+    # strict JSON NDJSON stream, and probing a non-attention/non-MoE MLP-only layer (nemotron_h layer 1).
+    ev4 = []
+    full4 = sc.live_path(path, "one tree", max_new=4, mode="completion", emit=ev4.append, log=lambda _: None)
+    preds4 = [e for e in ev4 if e["event"] == "prediction"]
+    check(full4["stop_reason"] in ("limit", "eos") and len(preds4) >= 1
+          and full4["generated_tokens"] == len(full4["generated_ids"])
+          and preds4[-1]["final"] is True
+          and preds4[-1]["token_id"] is not None
+          and full4["processed_positions"] >= full4["prompt_tokens"],
+          "live_path emits complete final prediction metadata, generated_ids and processed_positions")
+    if full4["stop_reason"] == "limit":
+        check(full4["generated_tokens"] == 4 and full4["processed_positions"] == full4["prompt_tokens"] + 3,
+              "4-token run returns all 4 tokens and exact residual count (prompt + 3)")
+
+    # Trailing incomplete UTF-8 byte token is flushed with U+FFFD rather than silently dropped
+    raw_tok = sc.get_tokenizer(sc.open_model(path))
+    incomplete_id = next((i for i, t in enumerate(raw_tok.tokens) if t == "\xc3" or (raw_tok.types[i] == 1 and len(t.encode("latin-1", "ignore")) == 1 and raw_tok.decode([i], final=False) == "")), None)
+    if incomplete_id is None:
+        check(raw_tok.decode([0], final=True) == raw_tok.decode([0], final=False), "UTF-8 decode handles final=True cleanly")
+    else:
+        check(raw_tok.decode([incomplete_id], final=True) == "\ufffd" and raw_tok.decode([incomplete_id], final=False) == "",
+              "final=True flushes trailing incomplete UTF-8 bytes instead of dropping them")
+
+    # API accepts tokens=128 (up to 256) and streams strict allow_nan=False NDJSON
+    started_job = post("/api/study/path", path=path, text="one tree", mode="completion", tokens=128)
+    check(started_job.status_code == 200 and "job" in started_job.json, "POST /api/study/path accepts tokens=128")
+    stream_resp = c.get(f"/api/jobs/{started_job.json['job']}/events")
+    lines = [ln for ln in stream_resp.get_data(as_text=True).splitlines() if ln.strip()]
+    parsed_packets = [json.loads(ln, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))) for ln in lines]
+    check(parsed_packets and parsed_packets[-1]["status"] == "done" and parsed_packets[-1]["result"]["generated_tokens"] >= 1,
+          "GET /api/jobs/<id>/events streams valid non-NaN NDJSON to completion")
+
+    # Non-attention / non-MoE MLP-only layer (nemotron_h layer 1) emits empty points[] yet stays probeable
+    nh_path = str(ta.TMP / "nemotron_h.gguf")
+    nh_events = []
+    nh_live = sc.live_path(nh_path, "one tree", max_new=1, mode="completion", emit=nh_events.append, log=lambda _: None)
+    nh_layer1 = next(e for e in nh_events if e["event"] == "layer" and e["layer"] == 1)
+    nh_probe = sc.live_probe(nh_path, nh_live["probe"], nh_live["prompt_tokens"] - 1, 1, 1, log=lambda _: None)
+    check(nh_layer1["points"] == [] and len(nh_probe["candidates"]) == 5,
+          "MLP-only layer with no attention/MoE points can still be probed via processed_positions")
+
     print(f"\n{ok} passed, {fail} failed")
     sys.exit(1 if fail else 0)
 

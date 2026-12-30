@@ -784,7 +784,7 @@ def _live_cache_budget():
     return int(ram * 0.45)
 
 
-def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode="chat"):
+def live_path(path, text, max_new=64, log=print, emit=None, cancel=None, *, mode="chat"):
     """A local chat or continuation, with layer visits streamed from the forward pass."""
     emit = emit or (lambda _event: None)
     started = time.monotonic()
@@ -797,16 +797,18 @@ def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode
     text = str(text)
     if not text.strip():
         raise ValueError("Enter a prompt with at least one token.")
+    max_new = max(1, min(256, int(max_new)))
     tok = get_tokenizer(m)
     chat = mode == "chat" and bool(m["meta"].get("tokenizer.chat_template"))
     prompt = tc.render_chat(m["meta"], [{"role": "user", "content": text}], thinking=False) if chat else text
     ids = [int(i) for i in tc.prompt_ids(tok, prompt)]
     if not ids:
         raise ValueError("Enter a prompt with at least one token.")
-    if len(ids) > 256:
-        raise ValueError(f"The formatted prompt has {len(ids)} tokens. Shorten it to at most 256 tokens.")
+    if len(ids) > 512:
+        raise ValueError(f"The formatted prompt has {len(ids)} tokens. Shorten it to at most 512 tokens.")
     tokens, gram = _path_tokens(m, tok, ids)
-    emit({"event": "prompt", "tokens": tokens, "ngram": gram, "mode": "chat" if chat else "completion"})
+    emit({"event": "prompt", "tokens": tokens, "ngram": gram, "mode": "chat" if chat else "completion",
+          "rendered_prompt": prompt})
     tc.unload()
     budget = _live_cache_budget()
     dense = not any("_exps." in name for name in m["tensors"])
@@ -816,7 +818,9 @@ def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode
     physical = getattr(model, "phys", list(range(model.n_layer)))
     st = tc.State(model.n_layer)
     generated, residuals = [], []
+    processed_positions = 0
     stop_reason = "limit"
+    stop_token = None
     for step in range(max_new):
         if cancel is not None and cancel.is_set():
             stop_reason = "cancelled"
@@ -838,14 +842,20 @@ def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode
         prob /= prob.sum()
         if rec.resid is not None:
             residuals.append(rec.resid)
+            processed_positions += int(rec.resid.shape[0])
         candidates = _predictions(prob, tok)
         token = candidates[0]["id"]
-        stop = tok.is_stop(token)
-        if not stop:
+        stop = bool(tok.is_stop(token))
+        if stop:
+            stop_token = {"id": token, "text": tok.piece(token), "control": True, "eos": True}
+        else:
             generated.append(token)
-        emit({"event": "prediction", "position": st.pos - 1, "stop": bool(stop),
+        is_last = stop or (step == max_new - 1)
+        emit({"event": "prediction", "position": st.pos - 1, "stop": stop, "final": is_last,
+              "token_id": token, "token_text": tok.piece(token),
               "candidates": candidates, "next_position": st.pos,
-              "reply": tok.decode(generated, final=False)})
+              "generated_count": len(generated), "processed_positions": processed_positions,
+              "reply": tok.decode(generated, final=is_last)})
         if stop:
             stop_reason = "eos"
             break
@@ -854,8 +864,12 @@ def live_path(path, text, max_new=32, log=print, emit=None, cancel=None, *, mode
     _LIVE_PROBES.clear()
     if residuals:
         _LIVE_PROBES[key] = (m["stamp"], physical, np.concatenate(residuals, axis=0))
-    return {"reply": tok.decode(generated, final=False), "prompt_tokens": len(tokens), "generated_tokens": len(generated),
-            "probe": key if residuals else None, "stop_reason": stop_reason, "seconds": round(time.monotonic() - started, 2)}
+    return {"reply": tok.decode(generated, final=True), "generated_ids": generated,
+            "prompt_tokens": len(tokens), "generated_tokens": len(generated),
+            "processed_positions": processed_positions, "stop_token": stop_token,
+            "rendered_prompt": prompt, "mode": "chat" if chat else "completion",
+            "probe": key if residuals else None, "stop_reason": stop_reason,
+            "seconds": round(time.monotonic() - started, 2)}
 
 
 def live_probe(path, key, token_pos, layer, visit, log=print, cancel=None):

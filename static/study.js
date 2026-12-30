@@ -1,6 +1,6 @@
 /* Study view: everything about one GGUF model file, read straight from the file (nothing is extracted).
    Other files add their own tabs with STUDY_TABS.push({id, label, show(box), when(overview)}). */
-const ST = { path: null, o: null, p: null, tab: "overview", layer: 0, models: null, seq: 0, tokText: "The capital of France is Paris.", code: null };
+const ST = { path: null, o: null, p: null, tab: "overview", layer: 0, models: null, seq: 0, tokText: "The capital of France is Paris.", code: null, arch: null };
 const STUDY_TABS = [];
 
 const stPost = (url, extra) => api("POST", url, { path: ST.path, ...extra });
@@ -22,7 +22,7 @@ async function openStudy(path, tab) {
   try {
     const r = await api("POST", "/api/study/open", { path });
     if (mine !== ST.seq) return;
-    Object.assign(ST, { path: r.overview.path, o: r.overview, p: r.pipeline, layer: 0, code: null });
+    Object.assign(ST, { path: r.overview.path, o: r.overview, p: r.pipeline, layer: 0, code: null, arch: null });
     history.replaceState(null, "", "#study:" + encodeURIComponent(ST.path));
     stFrame(tab || "overview");
   } catch (e) {

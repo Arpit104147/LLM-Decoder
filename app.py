@@ -196,7 +196,13 @@ def job_events(jid):
                 packet = {"stream": events, "log": logs, "status": status}
                 if status != "running":
                     packet.update(result=job["result"], error=job["error"])
-            yield json.dumps(packet) + "\n"
+            try:
+                line = json.dumps(packet, allow_nan=False) + "\n"
+            except ValueError:
+                line = json.dumps({"stream": [], "log": [], "status": "error",
+                                   "result": None, "error": "Stream produced a non-finite number."}) + "\n"
+                status = "error"
+            yield line
             if status != "running":
                 return
 
@@ -363,15 +369,15 @@ def study_film_input():
 def study_path():
     b = body()
     path, text = b.get("path"), str(b.get("text") or "").strip()
-    if not text or len(text) > 300:
-        return err("Enter a prompt between 1 and 300 characters.")
+    if not text or len(text) > 4000:
+        return err("Enter a prompt between 1 and 4000 characters.")
     ok = sc.engine_support(sc.open_model(path))
     if not ok["supported"]:
         return err(ok["reason"])
     mode = b.get("mode", "chat")
     if mode not in ("chat", "completion"):
         return err("Choose Chat or Continue text.")
-    steps = max(1, min(64, int(b.get("tokens", 32))))
+    steps = max(1, min(256, int(b.get("tokens", 64))))
     return job_response(start_job(sc.live_path, path, text, steps, mode=mode, stream=True,
                                   title="following the model's token path"))
 

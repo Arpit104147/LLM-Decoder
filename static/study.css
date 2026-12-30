@@ -62,7 +62,15 @@ button.st-tok.on { outline: 2px solid var(--accent); }
 .arch-toolbar label.grow { min-width: min(100%, 18rem); }
 .arch-toolbar label input { width: 100%; }
 .arch-toolbar #arch-status { margin: 8px 0 0; }
-.arch-reply { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+.arch-reply { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 10px 12px; min-height: 2.5em; background: var(--sunken); border: 1px solid var(--line); border-radius: var(--radius); }
+.arch-output { margin-top: 10px; display: grid; gap: 6px; }
+.arch-output[hidden] { display: none; }
+.arch-output-head { align-items: center; gap: 8px; }
+.arch-output-head b { font-size: 12px; }
+.arch-output-empty { color: var(--muted); font-style: italic; }
+.arch-prompt-preview { margin-top: 6px; }
+.arch-prompt-preview[hidden] { display: none; }
+.arch-prompt-preview pre { margin: 6px 0 0; padding: 8px 10px; background: var(--sunken); border: 1px solid var(--line); border-radius: var(--radius); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
 .arch-svg { margin-top: 10px; overflow: auto; border-radius: 12px; background: #101923; }
 .arch-svg svg { display: block; width: 100%; min-width: 680px; }
 .arch-node { cursor: pointer; outline: none; }
@@ -77,7 +85,16 @@ button.st-tok.on { outline: 2px solid var(--accent); }
 .arch-progress { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 .arch-progress[hidden] { display: none; }
 .arch-progress progress { flex: 1; accent-color: var(--accent); }
-.arch-control-token { opacity: .72; }
+.arch-control-token { opacity: .72; border-style: dashed; }
+.arch-gen-token { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.arch-eos-token { border-color: var(--ok); color: var(--ok); border-style: dashed; }
+.arch-pending-token { opacity: .78; border-style: dotted; }
+.arch-tok-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.arch-tok-legend[hidden] { display: none; }
+.arch-tok-legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; border: 1px solid var(--line2); background: var(--surface); }
+.arch-tok-legend .lg-ctrl::before { border-style: dashed; opacity: .72; }
+.arch-tok-legend .lg-gen::before { border-color: var(--accent); background: var(--accent-soft); }
+.arch-tok-legend .lg-eos::before { border-color: var(--ok); border-style: dashed; }
 @media (prefers-reduced-motion: reduce) {
   .arch-node > rect:first-of-type, .arch-phase > rect { transition: none; }
 }
