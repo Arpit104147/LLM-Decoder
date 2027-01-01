@@ -1607,8 +1607,8 @@ def read_computed_entries(path):
     with np.load(path) as z:
         if "format" in z.files and str(z["format"]) == "lora_v1":
             return [
-                ("lora", str(z[f"tensor{i}"]), -1, np.asarray(z[f"lora_a{i}"], np.float32),
-                 np.asarray(z[f"lora_b{i}"], np.float32))
+                ("lora", str(z[f"tensor{i}"]), int(z[f"expert{i}"]) if f"expert{i}" in z.files else -1,
+                 np.asarray(z[f"lora_a{i}"], np.float32), np.asarray(z[f"lora_b{i}"], np.float32))
                 for i in range(int(z["n"]))
             ]
         if "n" not in z.files:
@@ -2075,8 +2075,18 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None, lora_patches
         if lora_patches:
             chunk = np.array(chunk, dtype=np.float32, copy=True)
             r1 = r0 + len(chunk)
-            for la, lb in lora_patches:
-                chunk += lb[r0:r1].astype(np.float32) @ la.astype(np.float32)
+            for item in lora_patches:
+                if len(item) == 3:
+                    ex_id, out_f, la, lb = item[0], item[1], item[2][0], item[2][1]
+                else:
+                    ex_id, out_f, la, lb = -1, None, item[0], item[1]
+                if ex_id < 0:
+                    chunk += lb[r0:r1].astype(np.float32) @ la.astype(np.float32)
+                else:
+                    e0, e1 = ex_id * out_f, (ex_id + 1) * out_f
+                    ov0, ov1 = max(r0, e0), min(r1, e1)
+                    if ov0 < ov1:
+                        chunk[ov0 - r0: ov1 - r0] += lb[ov0 - e0: ov1 - e0].astype(np.float32) @ la.astype(np.float32)
         return chunk
 
     def temp(dtype, tshape):
@@ -2233,7 +2243,10 @@ def _select_smart_quant_type(d, ot, e, lora_patches, mode="balanced"):
         return e["type"]
     cols = int(e["numpy_shape"][-1])
     fallback = "Q8_0" if cols % 32 == 0 else "F16"
+    # For 3D MoE expert tensors with expert-indexed patches, check expert slices rather than full 3D matrix
     if mode == "high" or len(e["numpy_shape"]) != 2 or int(e["n_elements"]) <= _SMART_COMPACT_ELEMS or not lora_patches:
+        return fallback
+    if any(len(it) == 3 for it in lora_patches):
         return fallback
 
     # Build ascending candidate ladder (smallest bits-per-weight first)
@@ -2317,16 +2330,24 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
             w = Weights(d, ot, man)
             modified = set(edits) | {e["name"] for e in man if e["source"] != "original"}
             for p, ents in parsed_entries:
-                for _kind, name, _ex, la, lb in ents:
+                for _kind, name, ex_id, la, lb in ents:
                     if name not in w:
                         raise RuntimeError(f"Computed adapter {p.stem}: no tensor named {name!r}")
                     shape = tuple(w._e[name]["numpy_shape"])
-                    if len(shape) != 2 or la.ndim != 2 or lb.ndim != 2 or lb.shape[0] != shape[0] or la.shape[1] != shape[1] or lb.shape[1] != la.shape[0]:
-                        raise RuntimeError(f"Computed adapter {p.stem} doesn't fit {name} {shape} (the model changed?)")
-                    lora_by_tensor.setdefault(name, []).append((la, lb))
-                    modified.add(name)
-                    counts[name] = int(shape[0] * shape[1])
-                    log(f"LoRA adapter merge ({p.stem}): {name} (rank {la.shape[0]}, streamed)")
+                    if ex_id >= 0:
+                        if len(shape) != 3 or ex_id >= shape[0] or lb.shape[0] != shape[1] or la.shape[1] != shape[2] or lb.shape[1] != la.shape[0]:
+                            raise RuntimeError(f"Computed MoE adapter {p.stem} doesn't fit {name} expert {ex_id} {shape}")
+                        lora_by_tensor.setdefault(name, []).append((int(ex_id), int(shape[1]), (la, lb)))
+                        modified.add(name)
+                        counts[name] = counts.get(name, 0) + int(shape[1] * shape[2])
+                        log(f"MoE LoRA merge ({p.stem}): {name}[expert={ex_id}] (rank {la.shape[0]}, streamed)")
+                    else:
+                        if len(shape) != 2 or la.ndim != 2 or lb.ndim != 2 or lb.shape[0] != shape[0] or la.shape[1] != shape[1] or lb.shape[1] != la.shape[0]:
+                            raise RuntimeError(f"Computed adapter {p.stem} doesn't fit {name} {shape} (the model changed?)")
+                        lora_by_tensor.setdefault(name, []).append((la, lb))
+                        modified.add(name)
+                        counts[name] = int(shape[0] * shape[1])
+                        log(f"LoRA adapter merge ({p.stem}): {name} (rank {la.shape[0]}, streamed)")
     if not pure_lora_stream:
         w, edits, modified, counts, newp = _apply_all_edits(d, ot, man, log=log, extra_computed=extra_computed)
 

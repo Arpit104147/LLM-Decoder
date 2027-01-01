@@ -1475,6 +1475,62 @@ def surgery_lora_apply(ws, name):
         return err(str(e), 400)
 
 
+@app.get("/api/ws/<ws>/surgery/hardware-plan")
+def surgery_hardware_plan(ws):
+    ws_dir(ws)
+    import scale_core as scc
+    rows = _num_arg(request.args, "dataset_rows", 0, int)
+    mb = _num_arg(request.args, "dataset_mb", 0.0, float)
+    return jsonify(scc.auto_plan_hardware(ws, dataset_rows=rows, dataset_mb=mb))
+
+
+@app.post("/api/ws/<ws>/surgery/lora/compose")
+def surgery_lora_compose(ws):
+    ws_dir(ws)
+    import merge_core as mgc
+    b = body()
+    names = b.get("adapters") or []
+    if not isinstance(names, list) or len(names) < 2:
+        return err("Provide at least 2 saved adapters to compose.", 400)
+    try:
+        meta = mgc.compose_adapters(
+            ws, [str(x) for x in names],
+            weights=b.get("weights"),
+            method=str(b.get("method") or "dare_ties"),
+            density=float(b.get("density", 0.5)),
+            dare_drop=float(b.get("dare_drop", 0.0)),
+            out_name=str(b.get("out_name") or "composed_adapter"),
+            target_rank=_num_arg(b, "target_rank", None, int),
+        )
+        return jsonify(meta)
+    except (ValueError, FileNotFoundError) as e:
+        return err(str(e), 400)
+
+
+@app.get("/api/ws/<ws>/surgery/lora/<name>/diagnostics")
+def surgery_lora_diagnostics(ws, name):
+    ws_dir(ws)
+    import research_core as rsc
+    try:
+        return jsonify({
+            "diagnostics": rsc.adapter_diagnostics(ws, name),
+            "experiment_card": rsc.export_experiment_card(ws, name),
+        })
+    except (ValueError, FileNotFoundError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/export-cluster-job")
+def surgery_export_cluster_job(ws):
+    ws_dir(ws)
+    import scale_core as scc
+    b = body()
+    try:
+        return jsonify(scc.export_cluster_bundle(ws, config=b.get("config") if isinstance(b.get("config"), dict) else None))
+    except Exception as e:
+        return err(str(e), 400)
+
+
 @app.post("/api/ws/<ws>/surgery/surgical/run")
 def surgery_surgical_run(ws):
     ws_dir(ws)

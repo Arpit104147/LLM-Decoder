@@ -1447,3 +1447,66 @@ def build_mixture(spec: DatasetMixtureSpec, hf_token: str | None = None,
         "total_val": len(val),
         "warnings": warnings,
     }
+
+
+def build_streaming_shard(
+    raw_paths: list[str | Path],
+    out_dir: str | Path,
+    tok: Any,
+    meta: dict[str, Any],
+    *,
+    target_docs: list[str] | None = None,
+    keep_docs: int = 10_000,
+    seq_len: int = 512,
+    dedup: bool = True,
+    dsir_temperature: float = 1.0,
+    seed: int = 42,
+    log=print,
+) -> dict[str, Any]:
+    """O(1)-RAM streaming ingestion for multi-GB corpora: dedup -> optional DSIR -> packed memmap shard."""
+    import lora_core as lrc
+    import shard_core as shc
+
+    dedup_idx = shc.StreamingDedupIndex() if dedup else None
+    if target_docs:
+        filt = shc.DSIRFilter(temperature=dsir_temperature)
+        filt.fit_target(iter(target_docs))
+        filt.fit_raw(shc.iter_raw_stream(raw_paths), sample_docs=min(50_000, max(500, keep_docs * 2)))
+        filt.finalize()
+        picked = filt.select_streaming(shc.iter_raw_stream(raw_paths), k_keep=keep_docs, dedup=dedup_idx, seed=seed)
+    else:
+        picked = []
+        for obj in shc.iter_raw_stream(raw_paths):
+            txt = shc._extract_doc_text(obj)
+            if not txt.strip():
+                continue
+            if dedup_idx is not None and dedup_idx.check_and_add(txt):
+                continue
+            picked.append(obj)
+            if len(picked) >= keep_docs:
+                break
+
+    with shc.PackedShardWriter(out_dir, seq_len=seq_len, pad_id=0, vocab_size=int(len(meta.get("tokenizer.ggml.tokens") or []))) as wr:
+        for obj in picked:
+            if isinstance(obj, dict) and isinstance(obj.get("messages"), list):
+                ex = CanonicalExample(ex_id="sh", source_id="sh", category="shard", kind="chat", messages=obj["messages"])
+            elif isinstance(obj, dict) and ("question" in obj or "instruction" in obj) and ("answer" in obj or "output" in obj):
+                q = str(obj.get("question") or obj.get("instruction") or "")
+                a = str(obj.get("answer") or obj.get("output") or "")
+                ex = CanonicalExample(
+                    ex_id="sh", source_id="sh", category="shard", kind="qa",
+                    messages=[{"role": "user", "content": q}, {"role": "assistant", "content": a}],
+                    question=q, answer=a,
+                )
+            else:
+                txt = shc._extract_doc_text(obj)
+                ex = CanonicalExample(ex_id="sh", source_id="sh", category="shard", kind="text", text=txt)
+            ids, lbls = lrc.encode_example(tok, meta, ex, seq_len)
+            if ids:
+                wr.add_document(ids, lbls)
+        smeta = wr.close()
+    if dedup_idx is not None:
+        smeta["dedup_seen"] = dedup_idx.n_seen
+        smeta["dedup_dropped"] = dedup_idx.n_dup
+    log(f"Streaming shard ready: {smeta['n_rows']} packed rows ({smeta['n_docs']} docs, {smeta['packing_utilization_pct']}% utilization).")
+    return smeta

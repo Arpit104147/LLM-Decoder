@@ -45,7 +45,9 @@ except ImportError:  # pragma: no cover
     F = None
     TORCH_OK = False
 
+import cce_loss as cce
 import codegen_pytorch as cpt
+import cpu_ops
 import gguf_core as core
 import trace_core as tc
 
@@ -192,6 +194,7 @@ class _WeightLRUCache:
             ], dim=0)
 
         nbytes = w.numel() * w.element_size()
+        nbytes = w.numel() * w.element_size()
         if nbytes <= self.budget:
             while self._cache and self._used + nbytes > self.budget:
                 _, old = self._cache.popitem(last=False)
@@ -199,6 +202,23 @@ class _WeightLRUCache:
             self._cache[gguf_name] = w
             self._used += nbytes
         return w.to(device=device, dtype=dtype)
+
+    def raw_native_info(self, gguf_name: str, device: "torch.device", dtype: "torch.dtype", in_features: int):
+        """Return (rt.data, qt_name) if zero-dequant native AVX2/AVX-VNNI C kernel can handle this tensor."""
+        if (
+            not cpu_ops.HAS_NATIVE_CPU_KERNELS
+            or device.type != "cpu"
+            or dtype != torch.float32
+            or gguf_name in self.extra_edits
+            or self.spec.has_scale_tensors
+            or gguf_name not in self.ot
+        ):
+            return None
+        rt = self.ot[gguf_name]
+        qt_name = rt.tensor_type.name
+        if not cpu_ops.can_run_native(qt_name, in_features):
+            return None
+        return rt.data, qt_name
 
     def evict_prefix_layers(self, first_trainable_layer: int) -> int:
         """Drop all cached tensors belonging to frozen layers blk.0 .. blk.(first_trainable_layer-1)."""
@@ -230,13 +250,62 @@ if TORCH_OK:
         return w + (deq - w).detach()
 
 
+    def _unpermute_act_last(y: "torch.Tensor", unpermute_args, fused_qkv_dims) -> "torch.Tensor":
+        if unpermute_args is None and fused_qkv_dims is None:
+            return y
+        shape = y.shape
+        y2 = y.reshape(-1, shape[-1]).t().contiguous()
+        if unpermute_args is not None:
+            nh, hd, nr = unpermute_args
+            y2 = unpermute_gguf_rope(y2, nh, hd, nr)
+        else:
+            nh, nkv, hd, nr, q_end = fused_qkv_dims
+            k_end = q_end + nkv * hd
+            y2 = torch.cat([
+                unpermute_gguf_rope(y2[:q_end], nh, hd, nr),
+                unpermute_gguf_rope(y2[q_end:k_end], nkv, hd, nr),
+                y2[k_end:],
+            ], dim=0)
+        return y2.t().contiguous().reshape(shape)
+
+
+    def _permute_act_last(g: "torch.Tensor", unpermute_args, fused_qkv_dims) -> "torch.Tensor":
+        if unpermute_args is None and fused_qkv_dims is None:
+            return g
+        shape = g.shape
+        g2 = g.reshape(-1, shape[-1]).t().contiguous()
+        if unpermute_args is not None:
+            nh, hd, nr = unpermute_args
+            g2 = permute_hf_to_gguf_rope(g2, nh, hd, nr)
+        else:
+            nh, nkv, hd, nr, q_end = fused_qkv_dims
+            k_end = q_end + nkv * hd
+            g2 = torch.cat([
+                permute_hf_to_gguf_rope(g2[:q_end], nh, hd, nr),
+                permute_hf_to_gguf_rope(g2[q_end:k_end], nkv, hd, nr),
+                g2[k_end:],
+            ], dim=0)
+        return g2.t().contiguous().reshape(shape)
+
+
     class _QuantizedLinearFn(torch.autograd.Function):
-        """Forward uses on-demand dequantized frozen W; backward computes ONLY grad_x, grad_A, grad_B."""
+        """Forward uses zero-dequant AVX2/AVX-VNNI C kernels directly on mmap bytes (or LRU fallback)."""
 
         @staticmethod
         def forward(ctx, x, lora_x, lora_a, lora_b, bias, scale, cache, gguf_name, unpermute_args, fused_qkv_dims):
-            W = cache.get(gguf_name, x.device, x.dtype, unpermute_args, fused_qkv_dims)
-            out = F.linear(x, W, bias)
+            native = cache.raw_native_info(gguf_name, x.device, x.dtype, int(x.shape[-1]))
+            if native is not None:
+                w_raw, qt_name = native
+                out_f = int(tc._unpadded(reversed([int(v) for v in cache.ot[gguf_name].shape]))[0])
+                out = cpu_ops.linear_fwd_raw(x, w_raw, qt_name, out_f, int(x.shape[-1]))
+                out = _unpermute_act_last(out, unpermute_args, fused_qkv_dims)
+                if bias is not None:
+                    out = out + bias
+                ctx.native = (w_raw, qt_name, out_f, int(x.shape[-1]))
+            else:
+                W = cache.get(gguf_name, x.device, x.dtype, unpermute_args, fused_qkv_dims)
+                out = F.linear(x, W, bias)
+                ctx.native = None
             has_lora = (lora_a is not None) and (lora_b is not None)
             if has_lora:
                 lx = lora_x if lora_x is not None else x
@@ -258,8 +327,13 @@ if TORCH_OK:
 
         @staticmethod
         def backward(ctx, grad_out):
-            W = ctx.cache.get(ctx.gguf_name, grad_out.device, grad_out.dtype, ctx.unpermute_args, ctx.fused_qkv_dims)
-            grad_x = torch.matmul(grad_out, W).to(ctx.x_dtype)
+            if ctx.native is not None:
+                w_raw, qt_name, out_f, in_f = ctx.native
+                go_gguf = _permute_act_last(grad_out, ctx.unpermute_args, ctx.fused_qkv_dims)
+                grad_x = cpu_ops.linear_bwd_x_raw(go_gguf, w_raw, qt_name, out_f, in_f).to(ctx.x_dtype)
+            else:
+                W = ctx.cache.get(ctx.gguf_name, grad_out.device, grad_out.dtype, ctx.unpermute_args, ctx.fused_qkv_dims)
+                grad_x = torch.matmul(grad_out, W).to(ctx.x_dtype)
             grad_lx = None
             grad_a = None
             grad_b = None
@@ -299,6 +373,8 @@ if TORCH_OK:
                 self.bias = None
             self.lora_a: nn.Parameter | None = None
             self.lora_b: nn.Parameter | None = None
+            self.lora_a0: torch.Tensor | None = None
+            self.lora_b0: torch.Tensor | None = None
             self.dora_m: nn.Parameter | None = None
             self.lora_scale: float = 0.0
             self.lora_dropout: nn.Module = nn.Identity()
@@ -307,16 +383,44 @@ if TORCH_OK:
 
         def attach_lora(self, rank: int, alpha: float, dropout: float = 0.0,
                         device: torch.device | None = None, dtype: torch.dtype = torch.float32,
-                        use_rslora: bool = True, use_dora: bool = False, qat_bits: int = 4) -> None:
+                        use_rslora: bool = True, use_dora: bool = False, qat_bits: int = 4,
+                        init_mode: str = "standard") -> None:
             r = int(rank)
             if r <= 0:
                 raise ValueError("LoRA rank must be positive.")
-            a = torch.empty((r, self.in_features), device=device, dtype=dtype)
-            nn.init.kaiming_uniform_(a, a=math.sqrt(5))
-            b = torch.zeros((self.out_features, r), device=device, dtype=dtype)
-            self.lora_a = nn.Parameter(a)
-            self.lora_b = nn.Parameter(b)
             self.lora_scale = float(alpha) / (math.sqrt(float(r)) if use_rslora else float(r))
+            self.lora_a0 = None
+            self.lora_b0 = None
+            if str(init_mode).lower() == "pissa":
+                with torch.no_grad():
+                    W0 = self.cache.get(self.gguf_name, device or torch.device("cpu"), torch.float32,
+                                        self.unpermute_args, self.fused_qkv_dims)
+                    q = min(r + 8, min(int(W0.shape[0]), int(W0.shape[1])))
+                    U, S, V = torch.svd_lowrank(W0, q=q, niter=2)
+                    r_eff = min(r, int(S.numel()))
+                    sq = S[:r_eff].clamp(min=0.0).sqrt()
+                    inv_sc = 1.0 / math.sqrt(max(1e-12, self.lora_scale))
+                    b0 = (U[:, :r_eff] * sq.unsqueeze(0)) * inv_sc
+                    a0 = (V[:, :r_eff].t() * sq.unsqueeze(1)) * inv_sc
+                    if r_eff < r:
+                        b_pad = torch.zeros((self.out_features, r), device=device, dtype=dtype)
+                        a_pad = torch.zeros((r, self.in_features), device=device, dtype=dtype)
+                        b_pad[:, :r_eff] = b0.to(dtype)
+                        a_pad[:r_eff, :] = a0.to(dtype)
+                        b0, a0 = b_pad, a_pad
+                    else:
+                        b0 = b0.to(device=device, dtype=dtype)
+                        a0 = a0.to(device=device, dtype=dtype)
+                self.lora_a0 = a0.detach().clone()
+                self.lora_b0 = b0.detach().clone()
+                self.lora_a = nn.Parameter(a0.detach().clone())
+                self.lora_b = nn.Parameter(b0.detach().clone())
+            else:
+                a = torch.empty((r, self.in_features), device=device, dtype=dtype)
+                nn.init.kaiming_uniform_(a, a=math.sqrt(5))
+                b = torch.zeros((self.out_features, r), device=device, dtype=dtype)
+                self.lora_a = nn.Parameter(a)
+                self.lora_b = nn.Parameter(b)
             self.lora_dropout = nn.Dropout(float(dropout)) if dropout and dropout > 0 else nn.Identity()
             self.qat_ste_active = False
             self.qat_bits = int(qat_bits)
@@ -334,11 +438,13 @@ if TORCH_OK:
             else:
                 lx = None
             bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+            has_pissa = (self.lora_a0 is not None) and (self.lora_b0 is not None)
             if self.qat_ste_active and self.training and self.lora_a is not None and self.lora_b is not None:
-                # Straight-Through quantization polish so LoRA survives final Q4/Q8 re-quantization
                 lx_q = lx if lx is not None else x
                 W0 = self.cache.get(self.gguf_name, x.device, x.dtype, self.unpermute_args, self.fused_qkv_dims)
                 delta = self.lora_scale * torch.matmul(self.lora_b.to(x.dtype), self.lora_a.to(x.dtype))
+                if has_pissa:
+                    delta = delta - self.lora_scale * torch.matmul(self.lora_b0.to(x.dtype), self.lora_a0.to(x.dtype))
                 W_eff = W0 + delta
                 if self.dora_m is not None:
                     denom = torch.linalg.norm(W_eff.detach(), dim=1, keepdim=True).clamp(min=1e-6)
@@ -349,19 +455,65 @@ if TORCH_OK:
                 with torch.no_grad():
                     W0 = self.cache.get(self.gguf_name, x.device, torch.float32, self.unpermute_args, self.fused_qkv_dims)
                     delta = self.lora_scale * torch.matmul(self.lora_b.detach().float(), self.lora_a.detach().float())
+                    if has_pissa:
+                        delta = delta - self.lora_scale * torch.matmul(self.lora_b0.float(), self.lora_a0.float())
                     denom = torch.linalg.norm(W0 + delta, dim=1).clamp(min=1e-6).to(x.dtype)
                 out_nb = _QuantizedLinearFn.apply(
                     x, lx, self.lora_a, self.lora_b, None, self.lora_scale,
                     self.cache, self.gguf_name, self.unpermute_args, self.fused_qkv_dims,
                 )
+                if has_pissa:
+                    lx_p = lx if lx is not None else x
+                    out_nb = out_nb - self.lora_scale * F.linear(F.linear(lx_p, self.lora_a0.to(lx_p.dtype)), self.lora_b0.to(lx_p.dtype))
                 out = out_nb * (self.dora_m.to(out_nb.dtype) / denom)
                 if bias is not None:
                     out = out + bias
                 return out
-            return _QuantizedLinearFn.apply(
+            out = _QuantizedLinearFn.apply(
                 x, lx, self.lora_a, self.lora_b, bias, self.lora_scale,
                 self.cache, self.gguf_name, self.unpermute_args, self.fused_qkv_dims,
             )
+            if has_pissa:
+                lx_p = lx if lx is not None else x
+                out = out - self.lora_scale * F.linear(F.linear(lx_p, self.lora_a0.to(lx_p.dtype)), self.lora_b0.to(lx_p.dtype))
+            return out
+
+
+    def apply_lora_pro_grads(attached: list[tuple[str, "QuantizedBaseLinear"]], damping: float = 1e-6) -> None:
+        """Audited LoRA-Pro (Wang et al., ICLR 2025) minimum-norm Sylvester tangent-space gradient alignment."""
+        with torch.no_grad():
+            for _gn, mod in attached:
+                if mod.lora_a is None or mod.lora_b is None:
+                    continue
+                if mod.lora_a.grad is None or mod.lora_b.grad is None:
+                    continue
+                A = mod.lora_a.detach().float()
+                B = mod.lora_b.detach().float()
+                gA_raw = mod.lora_a.grad.detach().float()
+                gB_raw = mod.lora_b.grad.detach().float()
+                s = float(mod.lora_scale)
+                inv_s2 = 1.0 / max(1e-12, s * s)
+                r = int(A.size(0))
+                eye_r = torch.eye(r, dtype=torch.float32, device=A.device) * float(damping)
+                G_A = A @ A.t() + eye_r
+                G_A_inv = torch.linalg.inv(G_A)
+                if float(torch.linalg.norm(B).item()) < 1e-8:
+                    mod.lora_a.grad.zero_()
+                    mod.lora_b.grad.copy_((inv_s2 * (gB_raw @ G_A_inv)).to(mod.lora_b.grad.dtype))
+                    continue
+                G_B = B.t() @ B + eye_r
+                G_B_inv = torch.linalg.inv(G_B)
+                gA0 = inv_s2 * (G_B_inv @ gA_raw)
+                P_B_gB = B @ (G_B_inv @ (B.t() @ gB_raw))
+                gB0 = inv_s2 * ((gB_raw - P_B_gB) @ G_A_inv)
+                evals_B, Q_B = torch.linalg.eigh(G_B)
+                evals_A, Q_A = torch.linalg.eigh(G_A)
+                RHS = -(gA0 @ A.t())
+                R_tilde = Q_B.t() @ RHS @ Q_A
+                denom = (evals_B[:, None] + evals_A[None, :]).clamp(min=1e-12)
+                X = Q_B @ (R_tilde / denom) @ Q_A.t()
+                mod.lora_a.grad.copy_((gA0 + X @ A).to(mod.lora_a.grad.dtype))
+                mod.lora_b.grad.copy_((gB0 - B @ X).to(mod.lora_b.grad.dtype))
 
 
 _LARGE_EMB_FP32_BYTES = 128 * 1024 * 1024  # keep tiny test models F32; halve 150K-262K vocabs (1.21 GB -> 605 MB)
@@ -445,11 +597,13 @@ _BASE_LOCK = threading.Lock()
 
 
 def detach_all_lora(model: "nn.Module") -> None:
-    """Remove any attached LoRA/DoRA parameters so the frozen quantized base model can be reused cleanly."""
+    """Remove any attached LoRA/DoRA/PiSSA parameters so the frozen quantized base model can be reused cleanly."""
     for m in model.modules():
         if TORCH_OK and isinstance(m, QuantizedBaseLinear):
             m.lora_a = None
             m.lora_b = None
+            m.lora_a0 = None
+            m.lora_b0 = None
             m.dora_m = None
             m.lora_scale = 0.0
             m.lora_dropout = nn.Identity()
@@ -895,6 +1049,25 @@ def masked_lm_head_loss(
         return hidden.sum() * 0.0, None, shift_y.new_empty((0,))
     sel_h = shift_h[valid]
     sel_y = shift_y[valid]
+    # Fast online vocab-tiled Apple Cut Cross-Entropy for large vocabs (>= 32K)
+    if (
+        not return_top1_miss
+        and int(spec.vocab_size) >= 32768
+        and hasattr(model.lm_head, "weight")
+        and not isinstance(model.lm_head, QuantizedBaseLinear)
+        and model.lm_head.weight.dtype in (torch.float32, torch.bfloat16)
+    ):
+        loss = cce.cut_cross_entropy(
+            sel_h, model.lm_head.weight, sel_y,
+            bias=getattr(model.lm_head, "bias", None),
+            logit_scale=float(spec.logit_scale),
+            softcap=float(spec.final_logit_softcapping),
+            z_loss_weight=float(z_loss_weight or 0.0),
+            tile_size=4096,
+            skip_thresh=1e-6,
+        )
+        return loss, None, sel_y
+
     chunk_rows = max(1, min(int(sel_h.size(0)), int((8 * 1024 * 1024) // max(1, int(spec.vocab_size)))))
 
     def _project(h_chunk: "torch.Tensor") -> "torch.Tensor":
@@ -934,6 +1107,33 @@ def masked_lm_head_loss(
     return (total_loss / float(total_n), (wrong / float(total_n) if return_top1_miss else None), sel_y)
 
 
+def block_causal_mask(
+    doc_ids: "torch.Tensor",
+    dtype: "torch.dtype" = None,
+    sliding_window: int = 0,
+) -> "torch.Tensor":
+    """Exact 4D additive block-diagonal causal mask (+ optional sliding window) for zero-leak packed sequences.
+
+    doc_ids: [B, T] integer tensor where 0 = pad token (attends only to itself to avoid NaN softmax).
+    Returns: [B, 1, T, T] additive float mask (0.0 = attend, finfo.min = mask out).
+    """
+    dt = dtype or torch.float32
+    bsz, seq_len = doc_ids.shape
+    dev = doc_ids.device
+    idx = torch.arange(seq_len, device=dev)
+    causal = idx[None, :] <= idx[:, None]  # [T, T]
+    if sliding_window and sliding_window > 0:
+        causal = causal & ((idx[:, None] - idx[None, :]) < int(sliding_window))
+    same_doc = (doc_ids[:, :, None] == doc_ids[:, None, :]) & (doc_ids[:, :, None] > 0)
+    allowed = same_doc & causal.unsqueeze(0)
+    # Keep diagonal self-attention open on pad tokens so softmax rows never become all -inf -> NaN
+    diag = torch.eye(seq_len, dtype=torch.bool, device=dev).unsqueeze(0)
+    allowed = allowed | diag
+    min_val = torch.finfo(dt).min
+    mask = torch.zeros((bsz, 1, seq_len, seq_len), dtype=dt, device=dev)
+    return mask.masked_fill(~allowed.unsqueeze(1), min_val)
+
+
 def _forward_hidden(
     model: "nn.Module",
     input_ids: "torch.Tensor",
@@ -941,19 +1141,29 @@ def _forward_hidden(
     spec: cpt.PyTorchModelSpec,
     first_trainable_layer: int = 0,
     neftune_alpha: float = 0.0,
+    doc_ids: "torch.Tensor | None" = None,
+    position_ids_override: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
-    """Universal Tier-1 forward with NEFTune noise + frozen-prefix torch.no_grad() bypass (3x-6x faster CPU)."""
+    """Universal Tier-1 forward with NEFTune noise, packed zero-leak masks & frozen-prefix bypass."""
     base = model.model
     if input_ids.ndim == 1:
         input_ids = input_ids.unsqueeze(0)
     bsz, seq_len = input_ids.shape
     cut = max(0, min(int(first_trainable_layer), len(base.layers)))
 
-    if attention_mask is not None:
+    if position_ids_override is not None:
+        position_ids = position_ids_override.to(device=input_ids.device, dtype=torch.long)
+    elif attention_mask is not None and attention_mask.ndim == 2:
         full_pos = (attention_mask.to(torch.long).cumsum(-1) - 1).clamp(min=0)
         position_ids = full_pos[:, -seq_len:]
     else:
         position_ids = torch.arange(0, seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, -1)
+
+    global_pack_mask = block_causal_mask(doc_ids, dtype=torch.float32, sliding_window=0) if doc_ids is not None else None
+    swa_pack_mask = (
+        block_causal_mask(doc_ids, dtype=torch.float32, sliding_window=int(getattr(spec, "sliding_window", 0) or 0))
+        if (doc_ids is not None and spec.dual_swa_rope) else None
+    )
 
     with torch.no_grad():
         h_pref = base.embed_tokens(input_ids)
@@ -973,9 +1183,11 @@ def _forward_hidden(
             if spec.dual_swa_rope:
                 pe = pos_local if layer.self_attn.is_sliding else pos_global
                 remb = base.rotary_emb_local if layer.self_attn.is_sliding else base.rotary_emb
+                lm = (swa_pack_mask if layer.self_attn.is_sliding else global_pack_mask) if doc_ids is not None else attention_mask
             else:
                 pe, remb = pos_single, base.rotary_emb
-            h_pref = layer(h_pref, pe, position_ids, attention_mask, None, remb)
+                lm = global_pack_mask if doc_ids is not None else attention_mask
+            h_pref = layer(h_pref, pe, position_ids, lm, None, remb)
 
     hidden = h_pref.detach().requires_grad_(True) if model.training else h_pref
     for li in range(cut, len(base.layers)):
@@ -983,14 +1195,16 @@ def _forward_hidden(
         if spec.dual_swa_rope:
             pe = pos_local if layer.self_attn.is_sliding else pos_global
             remb = base.rotary_emb_local if layer.self_attn.is_sliding else base.rotary_emb
+            lm = (swa_pack_mask if layer.self_attn.is_sliding else global_pack_mask) if doc_ids is not None else attention_mask
         else:
             pe, remb = pos_single, base.rotary_emb
+            lm = global_pack_mask if doc_ids is not None else attention_mask
         if getattr(base, "gradient_checkpointing", False) and model.training:
             hidden = torch.utils.checkpoint.checkpoint(
-                layer, hidden, pe, position_ids, attention_mask, None, remb, use_reentrant=False
+                layer, hidden, pe, position_ids, lm, None, remb, use_reentrant=False
             )
         else:
-            hidden = layer(hidden, pe, position_ids, attention_mask, None, remb)
+            hidden = layer(hidden, pe, position_ids, lm, None, remb)
     return base.norm(hidden)
 
 
@@ -1120,6 +1334,19 @@ def sparse_kl_loss(
     sel_h = shift_h[valid]
     n_pos = min(int(sel_h.size(0)), int(ref_top_idx.size(0)))
     sel_h = sel_h[:n_pos]
+    if (
+        int(spec.vocab_size) >= 32768
+        and hasattr(model.lm_head, "weight")
+        and not isinstance(model.lm_head, QuantizedBaseLinear)
+        and model.lm_head.weight.dtype in (torch.float32, torch.bfloat16)
+    ):
+        return cce.cce_sparse_kl_loss(
+            sel_h, model.lm_head.weight, ref_top_idx[:n_pos], ref_top_lp[:n_pos],
+            bias=getattr(model.lm_head, "bias", None),
+            logit_scale=float(spec.logit_scale),
+            softcap=float(spec.final_logit_softcapping),
+            tile_size=4096,
+        )
     chunk_rows = max(1, min(n_pos, int((8 * 1024 * 1024) // max(1, int(spec.vocab_size)))))
     total_kl = sel_h.new_zeros(())
     ref_idx = ref_top_idx[:n_pos].to(sel_h.device)
@@ -1308,10 +1535,14 @@ class LoraTrainConfig:
     kl_weight: float = 0.12            # initial self-distilled top-32 KL anchor weight (0 disables)
     adaptive_kl: bool = True           # dynamically raise KL weight if KL > kl_target (locks normal style)
     kl_target: float = 0.05            # target forward KL in nats (~5% ppl drift ceiling)
+    kl_max_weight: float = 0.75        # calibrated ceiling (prevents over-braking exact numeric recall)
     z_loss_weight: float = 1e-4        # vocab-invariant logit Z-loss preventing logit blow-up (0 disables)
     early_stop_loss: float = 0.15      # stop cleanly when train EMA <= threshold (only when val is empty; 0 disables)
     early_stop_patience: int = 2       # stop after N non-improving val evals (0 disables)
     prefix_cache_mb: int = 192         # float16 frozen-prefix hidden-state cache limit (0 disables)
+    init_mode: str = "standard"        # "standard" | "pissa"
+    use_lora_pro: bool = False         # exact minimum-norm Sylvester tangent-space gradient alignment
+    rho1_keep_ratio: float = 1.0       # < 1.0 keeps top-p excess-loss tokens per sequence (Rho-1)
     protect_normal: bool = True        # preserve normal behavior & unrelated knowledge automatically
     qat_ste_ratio: float = 0.0         # fraction of final steps with Straight-Through quant noise (e.g. 0.25)
 
@@ -1361,10 +1592,14 @@ class LoraTrainConfig:
             kl_weight=max(0.0, min(5.0, float(d.get("kl_weight", 0.12)))),
             adaptive_kl=bool(d.get("adaptive_kl", True)),
             kl_target=max(0.005, min(1.0, float(d.get("kl_target", 0.05)))),
+            kl_max_weight=max(0.05, min(5.0, float(d.get("kl_max_weight", 0.75)))),
             z_loss_weight=max(0.0, min(0.05, float(d.get("z_loss_weight", 1e-4)))),
             early_stop_loss=max(0.0, min(5.0, float(d.get("early_stop_loss", 0.15)))),
             early_stop_patience=max(0, min(20, int(d.get("early_stop_patience", 2)))),
             prefix_cache_mb=max(0, min(2048, int(d.get("prefix_cache_mb", 192)))),
+            init_mode="pissa" if str(d.get("init_mode", "standard")).lower() == "pissa" else "standard",
+            use_lora_pro=bool(d.get("use_lora_pro", False)),
+            rho1_keep_ratio=max(0.1, min(1.0, float(d.get("rho1_keep_ratio", 1.0)))),
             protect_normal=bool(d.get("protect_normal", True)),
             qat_ste_ratio=max(0.0, min(0.8, float(d.get("qat_ste_ratio", 0.0)))),
         )
@@ -1474,7 +1709,8 @@ def _save_adapter_bundle(ws: str, cfg: LoraTrainConfig, spec: cpt.PyTorchModelSp
     adir.mkdir(parents=True, exist_ok=True)
     raw_scale = float(cfg.lora_alpha) / (math.sqrt(float(cfg.rank)) if cfg.use_rslora else float(cfg.rank))
     has_dora = any(len(v) >= 3 and v[2] is not None for v in best_state.values())
-    save_scale = 1.0 if has_dora else raw_scale
+    has_pissa = any(getattr(m, "lora_a0", None) is not None for _gn, m in attached)
+    save_scale = 1.0 if (has_dora or has_pissa) else raw_scale
     arrs: dict[str, Any] = {
         "n": np.array(len(attached)),
         "rank": np.array(cfg.rank),
@@ -1482,17 +1718,24 @@ def _save_adapter_bundle(ws: str, cfg: LoraTrainConfig, spec: cpt.PyTorchModelSp
         "rope_gguf_interleaved": np.array(bool(spec.rope_gguf_interleaved)),
         "use_rslora": np.array(bool(cfg.use_rslora)),
         "use_dora": np.array(bool(has_dora)),
+        "init_mode": np.array("pissa" if has_pissa else "standard"),
     }
     tensor_names = []
     for i, (gn, mod) in enumerate(attached):
         st_tup = best_state[gn]
         a_np, b_hf_np = st_tup[0], st_tup[1]
         m_np = st_tup[2] if len(st_tup) >= 3 else None
+        pissa_sub = (
+            raw_scale * (mod.lora_b0.detach().cpu().numpy().astype(np.float32) @ mod.lora_a0.detach().cpu().numpy().astype(np.float32))
+            if (has_pissa and mod.lora_a0 is not None and mod.lora_b0 is not None) else None
+        )
         if has_dora and m_np is not None:
-            # Convert exact DoRA effective delta into top-r SVD (A_eff, B_eff) with scale=1.0 for universal llama.cpp compatibility
             with torch.no_grad():
                 W0 = mod.cache.get(gn, torch.device("cpu"), torch.float32, mod.unpermute_args, mod.fused_qkv_dims).numpy()
-            w_eff = W0 + raw_scale * (b_hf_np.astype(np.float32) @ a_np.astype(np.float32))
+            delta_raw = raw_scale * (b_hf_np.astype(np.float32) @ a_np.astype(np.float32))
+            if pissa_sub is not None:
+                delta_raw = delta_raw - pissa_sub
+            w_eff = W0 + delta_raw
             row_n = np.maximum(np.linalg.norm(w_eff, axis=1, keepdims=True), 1e-6)
             delta_eff = (m_np[:, None].astype(np.float32) / row_n) * w_eff - W0
             U, sv, Vt = np.linalg.svd(delta_eff.astype(np.float64), full_matrices=False)
@@ -1500,6 +1743,12 @@ def _save_adapter_bundle(ws: str, cfg: LoraTrainConfig, spec: cpt.PyTorchModelSp
             a_save = Vt[:r_eff].astype(np.float32)
             b_hf_save = (U[:, :r_eff] * sv[:r_eff]).astype(np.float32)
             arrs[f"dora_m{i}"] = np.ascontiguousarray(m_np, dtype=np.float32)
+        elif pissa_sub is not None:
+            delta_eff = raw_scale * (b_hf_np.astype(np.float32) @ a_np.astype(np.float32)) - pissa_sub
+            U, sv, Vt = np.linalg.svd(delta_eff.astype(np.float64), full_matrices=False)
+            r_eff = min(int(cfg.rank), len(sv))
+            a_save = Vt[:r_eff].astype(np.float32)
+            b_hf_save = (U[:, :r_eff] * sv[:r_eff]).astype(np.float32)
         elif has_dora:
             a_save = a_np
             b_hf_save = b_hf_np * raw_scale
@@ -1578,6 +1827,7 @@ def train_lora(
                 sub.attach_lora(
                     cfg.rank, cfg.lora_alpha, cfg.lora_dropout, device=device, dtype=torch.float32,
                     use_rslora=cfg.use_rslora, use_dora=cfg.use_dora, qat_bits=qbits,
+                    init_mode=cfg.init_mode,
                 )
                 attached.append((gn, sub))
 
@@ -1803,9 +2053,11 @@ def train_lora(
                             (eff_kl_weight * kl_t).backward()
                         if cfg.adaptive_kl and math.isfinite(kl_val):
                             if kl_val > cfg.kl_target:
-                                eff_kl_weight = min(2.0, eff_kl_weight * 1.25)
+                                eff_kl_weight = min(float(cfg.kl_max_weight), eff_kl_weight * 1.25)
                             elif kl_val < 0.5 * cfg.kl_target:
                                 eff_kl_weight = max(0.02, eff_kl_weight * 0.90)
+                    if cfg.use_lora_pro:
+                        apply_lora_pro_grads(attached)
                     cur_lr = lr_at(opt_step)
                     for pg in opt.param_groups:
                         pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))

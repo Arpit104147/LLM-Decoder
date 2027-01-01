@@ -1011,6 +1011,8 @@ def apply_rotary_pos_emb(
         device: torch.device,
         padding_mask_2d: Optional[torch.Tensor],
     ) -> Optional[torch.Tensor]:
+        if padding_mask_2d is not None and padding_mask_2d.ndim == 4:
+            return padding_mask_2d.to(dtype=dtype, device=device)
 {mask_fast_path}
         q_idx = torch.arange(kv_len - q_len, kv_len, device=device)[:, None]
         k_idx = torch.arange(kv_len, device=device)[None, :]

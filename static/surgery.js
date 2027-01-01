@@ -38,10 +38,13 @@
       kl_weight: 0.12,
       adaptive_kl: true,
       kl_target: 0.05,
+      kl_max_weight: 0.75,
       z_loss_weight: 0.0001,
       early_stop_loss: 0.15,
       early_stop_patience: 2,
       prefix_cache_mb: 192,
+      init_mode: "standard",
+      use_lora_pro: false,
       qat_ste_ratio: 0.0,
     },
     mergePrecision: "smart",
@@ -440,6 +443,14 @@
             </div>
             <div class="sg-row" style="margin-top:8px">
               <label class="small"><input type="checkbox" id="sgAdaptKl" ${SG.lora.adaptive_kl ? "checked" : ""}> Adaptive KL lock</label>
+              <label class="small">Max KL <input id="sgKlMax" type="number" step="0.05" min="0.05" max="5" value="${SG.lora.kl_max_weight}" style="width:60px"></label>
+              <label class="small">Init
+                <select id="sgInitMode">
+                  <option value="standard" ${SG.lora.init_mode === "standard" ? "selected" : ""}>Standard</option>
+                  <option value="pissa" ${SG.lora.init_mode === "pissa" ? "selected" : ""}>PiSSA (SVD)</option>
+                </select>
+              </label>
+              <label class="small"><input type="checkbox" id="sgLoraPro" ${SG.lora.use_lora_pro ? "checked" : ""}> LoRA-Pro (Sylvester)</label>
               <label class="small"><input type="checkbox" id="sgRslora" ${SG.lora.use_rslora ? "checked" : ""}> rsLoRA scaling</label>
               <label class="small"><input type="checkbox" id="sgDora" ${SG.lora.use_dora ? "checked" : ""}> DoRA (magnitude + direction)</label>
               ${ALL_MODS.map(m => `<label class="small"><input type="checkbox" data-mod="${m}" ${SG.lora.target_modules.includes(m) ? "checked" : ""}> ${m}</label>`).join("")}
@@ -488,6 +499,7 @@
                 <option value="exact" ${SG.mergePrecision === "exact" ? "selected" : ""}>Exact FP32 (largest, zero rounding)</option>
               </select>
             </label>
+            <button class="sm" id="sgClusterBtn" title="Export standalone torchrun FSDP2/DDP cluster job (.zip)">Export Cluster Job</button>
             <button class="sm" id="sgRefreshSaved">Refresh</button>
           </div>
         </div>
@@ -741,6 +753,9 @@
     syncField("sgLoraPlus", SG.lora, "lora_plus_ratio", true);
     syncField("sgKlW", SG.lora, "kl_weight", true);
     syncField("sgKlTgt", SG.lora, "kl_target", true);
+    syncField("sgKlMax", SG.lora, "kl_max_weight", true);
+    syncField("sgInitMode", SG.lora, "init_mode");
+    if (el("sgLoraPro")) el("sgLoraPro").onchange = e => SG.lora.use_lora_pro = e.target.checked;
     syncField("sgZLoss", SG.lora, "z_loss_weight", true);
     syncField("sgEarlyLoss", SG.lora, "early_stop_loss", true);
     syncField("sgPrefCache", SG.lora, "prefix_cache_mb", true);
@@ -806,6 +821,13 @@
       } catch (e) { toast(e.message, true); }
     };
 
+    if (el("sgClusterBtn")) el("sgClusterBtn").onclick = async () => {
+      try {
+        const res = await api("POST", wsUrl("/surgery/export-cluster-job"), { config: SG.lora });
+        toast(`Saved ${res.filename} (${fmtBytes(res.size_bytes)})`);
+        window.location.href = res.download_url;
+      } catch (e) { toast(e.message, true); }
+    };
     if (el("sgRefreshSaved")) el("sgRefreshSaved").onclick = async () => { await refreshSaved(); render(); };
 
     document.querySelectorAll("[data-exp-lora]").forEach(b => b.onclick = async () => {

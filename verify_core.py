@@ -62,7 +62,7 @@ def token_f1(pred: str, gold: str) -> float:
     g_str = " ".join(_norm_words(gold))
     if not g_str:
         return 0.0
-    if g_str in p_str:
+    if re.search(rf"(?<![a-z0-9]){re.escape(g_str)}(?![a-z0-9])", p_str):
         return 1.0
     pw, gw = p_str.split(), g_str.split()
     if not pw:
