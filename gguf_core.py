@@ -2217,9 +2217,73 @@ def check_layer_count(meta, man, orig_meta, orig_names):
                          f"{want}, or add / remove layers in Grow model (which keeps the two in step).")
 
 
+_SMART_COMPACT_ELEMS = 2_500_000  # <= 2.5M params (attn q/k/v/o) go straight to Q8_0 (~tiny size cost)
+
+
+def _select_smart_quant_type(d, ot, e, lora_patches, mode="balanced"):
+    """Pick the smallest GGUF quant type that preserves LoRA delta fidelity on an edited <8-bit tensor.
+    Modes:
+      - 'high':     always promote modified <8-bit tensors to Q8_0 (or F16 if cols % 32 != 0).
+      - 'balanced': compact tensors (<=2.5M) -> Q8_0; large tensors (>2.5M, e.g. ffn_down) test the
+                    smallest ladder step [orig, Q5_K/Q5_0, Q6_K, Q8_0] on 64 evenly-spaced rows and pick
+                    the first type achieving realized-delta cosine >= 0.97 and relative error <= 0.30.
+    """
+    qt_orig = quant_type(e["type"])
+    if qt_orig in (QT.F32, QT.F16, QT.BF16, QT.F64, QT.Q8_0, *INT_TYPES):
+        return e["type"]
+    cols = int(e["numpy_shape"][-1])
+    fallback = "Q8_0" if cols % 32 == 0 else "F16"
+    if mode == "high" or len(e["numpy_shape"]) != 2 or int(e["n_elements"]) <= _SMART_COMPACT_ELEMS or not lora_patches:
+        return fallback
+
+    # Build ascending candidate ladder (smallest bits-per-weight first)
+    cands = []
+    if _has_encoder(qt_orig) and cols % GGML_QUANT_SIZES[qt_orig][0] == 0:
+        cands.append(e["type"])
+    if cols % 256 == 0 and _has_encoder(QT.Q5_K):
+        cands.append("Q5_K")
+    elif cols % 32 == 0 and _has_encoder(QT.Q5_0):
+        cands.append("Q5_0")
+    if cols % 256 == 0 and _has_encoder(QT.Q6_K):
+        cands.append("Q6_K")
+    cands.append(fallback)
+    cands = list(dict.fromkeys(cands))
+
+    rows, _cols, base_fn, _t = _row_source(d, ot, e)
+    idx = np.linspace(0, rows - 1, min(64, rows), dtype=np.int64)
+    w0 = np.vstack([base_fn(int(r), int(r) + 1).astype(np.float32) for r in idx])
+    dw = np.zeros_like(w0, dtype=np.float32)
+    for la, lb in lora_patches:
+        dw += lb[idx].astype(np.float32) @ la.astype(np.float32)
+    dw_norm = float(np.linalg.norm(dw))
+    if dw_norm < 1e-8:
+        return e["type"]
+    w1 = w0 + dw
+
+    for cand in cands:
+        if cand == fallback:
+            return cand
+        qt = quant_type(cand)
+        bs = GGML_QUANT_SIZES[qt][0]
+        if cols % bs != 0:
+            continue
+        enc = _quantize_blocks_optimal(w1.reshape(-1, bs), qt)
+        if enc is None:
+            continue
+        w1_q = _decode(enc, qt).reshape(w1.shape)
+        dw_hat = w1_q - w0
+        hat_norm = float(np.linalg.norm(dw_hat))
+        cos = float(np.sum(dw_hat * dw) / (hat_norm * dw_norm + 1e-12))
+        rel_err = float(np.linalg.norm(dw_hat - dw) / (dw_norm + 1e-12))
+        if cos >= 0.97 and rel_err <= 0.30:
+            return cand
+    return fallback
+
+
 def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_computed=(), smart_quant=False):
     """exact=True: store edited quantized / F16 tensors as F32 so typed values are kept exactly.
-    smart_quant=True: keep untouched low-bit tensors byte-for-byte, promote ONLY modified <8-bit tensors to Q8_0.
+    smart_quant: False/'same' = strict same-bit; True/'balanced'/'smart' = Q8_0 on compact tensors +
+    adaptive Q5_K/Q5_0/Q6_K/Q8_0 ladder on large matrices; 'high'/'smart_high' = Q8_0 on all edited <8-bit.
     Untouched tensors are always copied as-is."""
     d = workspace_dir(ws)
     info, reader, ot = open_source(d)
@@ -2266,14 +2330,26 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
     if not pure_lora_stream:
         w, edits, modified, counts, newp = _apply_all_edits(d, ot, man, log=log, extra_computed=extra_computed)
 
+    if smart_quant in (True, "balanced", "smart"):
+        smart_mode = "balanced"
+    elif smart_quant in ("high", "smart_high"):
+        smart_mode = "high"
+    else:
+        smart_mode = None
+    _target_cache = {}
+
     def target_of(e):
+        nm = e["name"]
+        if nm in _target_cache:
+            return _target_cache[nm]
         if exact and quant_type(e["type"]) not in (QT.F32, QT.F64, *INT_TYPES):
-            return "F32"                  # F16 keeps only ~3-4 digits; F32 keeps every digit shown in the grid
-        if smart_quant:
-            qt_orig = quant_type(e["type"])
-            if qt_orig not in (QT.F32, QT.F16, QT.BF16, QT.F64, QT.Q8_0, *INT_TYPES):
-                return "Q8_0" if int(e["numpy_shape"][-1]) % 32 == 0 else "F16"
-        return e["type"]
+            t_out = "F32"                 # F16 keeps only ~3-4 digits; F32 keeps every digit shown in the grid
+        elif smart_mode is not None:
+            t_out = _select_smart_quant_type(d, ot, e, lora_by_tensor.get(nm), mode=smart_mode)
+        else:
+            t_out = e["type"]
+        _target_cache[nm] = t_out
+        return t_out
 
     # disk space: the new file, plus temporary files for the edited tensors (deleted afterwards)
     out_bytes = temp_bytes = 0
@@ -2329,7 +2405,10 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
                                                                tmp_files, orig_type,
                                                                lora_patches=lora_by_tensor.get(e["name"]))
                 if target != e["type"]:
-                    note = f"kept your exact values: stored as {tname} instead of {e['type']}"
+                    if smart_mode is not None:
+                        note = f"Smart-Bit Merge ({smart_mode}): stored as {tname} instead of {e['type']}"
+                    else:
+                        note = f"kept your exact values: stored as {tname} instead of {e['type']}"
                 writer.add_tensor(e["name"], data, raw_dtype=raw)
                 expected[e["name"]] = (tuple(e["numpy_shape"]), tname, int(data.nbytes))
                 src_label = {"original": orig_type, "zeros": "new (zeros)", "npy": "resized"}[e["source"]]

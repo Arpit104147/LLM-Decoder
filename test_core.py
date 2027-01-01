@@ -88,9 +88,11 @@ class _Llama:
                                   stdout=self.logf, stderr=self.logf, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         for _ in range(900):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1)
-                return
-            except Exception:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1):
+                    return
+            except Exception as ex:
+                if hasattr(ex, "close"):
+                    ex.close()
                 if self.p.poll() is not None:
                     self.logf.seek(0)
                     raise RuntimeError("llama.cpp didn't start: " + self.logf.read().decode(errors="replace")[-800:])

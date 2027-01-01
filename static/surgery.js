@@ -35,7 +35,13 @@
       lora_plus_ratio: 4.0,
       neftune_alpha: 5.0,
       use_dora: false,
-      kl_weight: 0.08,
+      kl_weight: 0.12,
+      adaptive_kl: true,
+      kl_target: 0.05,
+      z_loss_weight: 0.0001,
+      early_stop_loss: 0.15,
+      early_stop_patience: 2,
+      prefix_cache_mb: 192,
       qat_ste_ratio: 0.0,
     },
     mergePrecision: "smart",
@@ -417,6 +423,10 @@
               <div class="sg-field"><label>Weight cache budget (MB, 0 = auto)</label><input id="sgLoraCache" type="number" min="0" max="4096" value="${SG.lora.cache_budget_mb}"></div>
               <div class="sg-field"><label>LoRA+ B/A LR ratio</label><input id="sgLoraPlus" type="number" step="0.5" min="1" max="16" value="${SG.lora.lora_plus_ratio}"></div>
               <div class="sg-field"><label>KL anti-forgetting weight</label><input id="sgKlW" type="number" step="0.01" min="0" max="2" value="${SG.lora.kl_weight}"></div>
+              <div class="sg-field"><label>KL target (nats)</label><input id="sgKlTgt" type="number" step="0.005" min="0.005" max="1" value="${SG.lora.kl_target}"></div>
+              <div class="sg-field"><label>Logit Z-loss (anti-spike)</label><input id="sgZLoss" type="number" step="0.0001" min="0" max="0.05" value="${SG.lora.z_loss_weight}"></div>
+              <div class="sg-field"><label>Early stop loss (0=off)</label><input id="sgEarlyLoss" type="number" step="0.05" min="0" max="5" value="${SG.lora.early_stop_loss}"></div>
+              <div class="sg-field"><label>Prefix cache (MB, 0=off)</label><input id="sgPrefCache" type="number" step="32" min="0" max="2048" value="${SG.lora.prefix_cache_mb}"></div>
               <div class="sg-field"><label>NEFTune noise alpha</label><input id="sgNeft" type="number" step="1" min="0" max="20" value="${SG.lora.neftune_alpha}"></div>
               <div class="sg-field"><label>QAT-STE final fraction (0–0.5)</label><input id="sgQat" type="number" step="0.05" min="0" max="0.5" value="${SG.lora.qat_ste_ratio}"></div>
               <div class="sg-field"><label>Adapter file format</label>
@@ -429,6 +439,7 @@
               </div>
             </div>
             <div class="sg-row" style="margin-top:8px">
+              <label class="small"><input type="checkbox" id="sgAdaptKl" ${SG.lora.adaptive_kl ? "checked" : ""}> Adaptive KL lock</label>
               <label class="small"><input type="checkbox" id="sgRslora" ${SG.lora.use_rslora ? "checked" : ""}> rsLoRA scaling</label>
               <label class="small"><input type="checkbox" id="sgDora" ${SG.lora.use_dora ? "checked" : ""}> DoRA (magnitude + direction)</label>
               ${ALL_MODS.map(m => `<label class="small"><input type="checkbox" data-mod="${m}" ${SG.lora.target_modules.includes(m) ? "checked" : ""}> ${m}</label>`).join("")}
@@ -471,7 +482,8 @@
           <div class="sg-row">
             <label class="small">Full model precision
               <select id="sgMergePrec">
-                <option value="smart" ${SG.mergePrecision === "smart" ? "selected" : ""}>Smart-Bit (default — Q8 on edited layers, Q4 elsewhere)</option>
+                <option value="smart" ${SG.mergePrecision === "smart" ? "selected" : ""}>Smart-Bit Balanced (default — Q8 attn, adaptive Q5/Q6 MLP)</option>
+                <option value="smart_high" ${SG.mergePrecision === "smart_high" ? "selected" : ""}>Smart-Bit High (Q8 on all edited matrices)</option>
                 <option value="same" ${SG.mergePrecision === "same" ? "selected" : ""}>Strict Same-Bit (exact original quant + L2 scale)</option>
                 <option value="exact" ${SG.mergePrecision === "exact" ? "selected" : ""}>Exact FP32 (largest, zero rounding)</option>
               </select>
@@ -507,15 +519,23 @@
         ${SG.verifyReport ? `
           <div class="sg-preview">
             <div class="sg-pills">
-              <span class="sg-pill ok">Retention: <b>${esc(SG.verifyReport.retention_verdict)}</b> (drift ${SG.verifyReport.ppl_drift_pct >= 0 ? "+" : ""}${SG.verifyReport.ppl_drift_pct}%)</span>
+              <span class="sg-pill">${SG.verifyReport.engine === "llama" ? "llama.cpp fast" : "PyTorch"}${SG.verifyReport.max_new ? ` · ${SG.verifyReport.max_new} tok` : ""}</span>
+              <span class="sg-pill ${SG.verifyReport.ppl_drift_pct <= 15 ? "ok" : "warn"}">Retention: <b>${esc(SG.verifyReport.retention_verdict)}</b> (drift ${SG.verifyReport.ppl_drift_pct >= 0 ? "+" : ""}${SG.verifyReport.ppl_drift_pct}%)</span>
               ${SG.verifyReport.recall_after_pct != null ? `<span class="sg-pill">Recall: <b>${SG.verifyReport.recall_before_pct}% → ${SG.verifyReport.recall_after_pct}%</b></span>` : ""}
-              ${SG.verifyReport.merge_check ? `<span class="sg-pill">Merge fidelity: <b>${SG.verifyReport.merge_check.top1_agreement_pct}%</b></span>` : ""}
+              ${SG.verifyReport.merge_check && SG.verifyReport.merge_check.merged_recall_pct != null ? `<span class="sg-pill ok">Merged .gguf Recall: <b>${SG.verifyReport.merge_check.merged_recall_pct}%</b></span>` : ""}
+              ${SG.verifyReport.merge_check ? `<span class="sg-pill">Logit agreement: <b>${SG.verifyReport.merge_check.top1_agreement_pct}%</b></span>` : ""}
             </div>
+            ${(SG.verifyReport.qa_samples || []).slice(0, 4).map(s => `
+              <div class="small" style="margin-top:6px;border-top:1px solid var(--line);padding-top:4px">
+                <b>Q: ${esc(s.question)}</b> <span class="muted">(expected: ${esc(s.expected)})</span><br>
+                <span class="muted">Base:</span> ${esc(s.base_reply || "—")}<br>
+                <span class="muted">Tuned:</span> ${esc(s.tuned_reply || "—")}${s.merged_reply != null ? `<br><span class="muted">Merged:</span> ${esc(s.merged_reply || "—")}` : ""}
+              </div>`).join("")}
             ${(SG.verifyReport.anchor_samples || []).slice(0, 3).map(s => `
               <div class="small" style="margin-top:6px;border-top:1px solid var(--line);padding-top:4px">
                 <b>${esc(s.prompt)}</b><br>
                 <span class="muted">Base:</span> ${esc(s.base_reply || "—")}<br>
-                <span class="muted">Tuned:</span> ${esc(s.tuned_reply || "—")}
+                <span class="muted">Tuned:</span> ${esc(s.tuned_reply || "—")}${s.merged_reply != null ? `<br><span class="muted">Merged:</span> ${esc(s.merged_reply || "—")}` : ""}
               </div>`).join("")}
           </div>` : ""}
 
@@ -720,9 +740,14 @@
     syncField("sgLoraCache", SG.lora, "cache_budget_mb", true);
     syncField("sgLoraPlus", SG.lora, "lora_plus_ratio", true);
     syncField("sgKlW", SG.lora, "kl_weight", true);
+    syncField("sgKlTgt", SG.lora, "kl_target", true);
+    syncField("sgZLoss", SG.lora, "z_loss_weight", true);
+    syncField("sgEarlyLoss", SG.lora, "early_stop_loss", true);
+    syncField("sgPrefCache", SG.lora, "prefix_cache_mb", true);
     syncField("sgNeft", SG.lora, "neftune_alpha", true);
     syncField("sgQat", SG.lora, "qat_ste_ratio", true);
     syncField("sgLoraDtype", SG.lora, "export_dtype");
+    if (el("sgAdaptKl")) el("sgAdaptKl").onchange = e => SG.lora.adaptive_kl = e.target.checked;
     if (el("sgProtectNorm")) el("sgProtectNorm").onchange = e => SG.lora.protect_normal = e.target.checked;
     if (el("sgNatKnow")) el("sgNatKnow").onchange = e => SG.lora.natural_knowledge = e.target.checked;
     if (el("sgRslora")) el("sgRslora").onchange = e => SG.lora.use_rslora = e.target.checked;

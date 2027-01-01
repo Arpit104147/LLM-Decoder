@@ -1393,22 +1393,22 @@ def surgery_free_memory(ws):
 
 @app.post("/api/ws/<ws>/surgery/lora/<name>/export-merged")
 def surgery_lora_export_merged(ws, name):
-    """Apply saved adapter as factored patch and export standalone merged .gguf (smart_quant=True default!)."""
+    """Apply saved adapter as factored patch and export standalone merged .gguf (smart balanced default!)."""
     ws_dir(ws)
     b = body()
     precision = str(b.get("precision") or "smart").lower()
-    if precision not in ("smart", "same", "exact"):
-        return err("precision must be 'smart', 'same', or 'exact'.", 400)
+    if precision not in ("smart", "smart_high", "same", "exact"):
+        return err("precision must be 'smart', 'smart_high', 'same', or 'exact'.", 400)
 
     def _merge_and_export(log):
         d = ws_dir(ws)
         res = lrc.apply_lora_to_workspace(ws, name, computed_name=f"lora_{name}")
-        suffix = "smart" if precision == "smart" else ("exact" if precision == "exact" else "same")
-        out_path = d / "exports" / f"{ws}_{name}_{suffix}.gguf"
+        out_path = d / "exports" / f"{ws}_{name}_{precision}.gguf"
+        sq = "balanced" if precision == "smart" else ("high" if precision == "smart_high" else False)
         core.export_gguf(
             ws, out_path=out_path, log=log,
             exact=(precision == "exact"),
-            smart_quant=(precision == "smart"),
+            smart_quant=sq,
             record=False,
         )
         return {
@@ -1429,11 +1429,24 @@ def surgery_lora_verify(ws, name):
     b = body()
     eval_qa = b.get("eval_qa") if isinstance(b.get("eval_qa"), list) else None
     merged_file = b.get("merged_file") or None
-    merged_path = (ws_dir(ws) / "exports" / Path(str(merged_file)).name) if merged_file else None
-    max_new = max(4, min(128, _num_arg(b, "max_new", 28, int)))
+    engine = str(b.get("engine") or "auto").lower()
+    if engine not in ("auto", "llama", "torch"):
+        return err("engine must be 'auto', 'llama', or 'torch'.", 400)
+    d = ws_dir(ws)
+    merged_path = None
+    if merged_file:
+        merged_path = d / "exports" / Path(str(merged_file)).name
+    elif b.get("auto_merged", True):
+        cands = sorted((d / "exports").glob(f"{ws}_{name}_*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            merged_path = cands[0]
+    max_new = max(4, min(256, _num_arg(b, "max_new", 48, int)))
 
     def _run_verify(log, cancel):
-        return vfc.verify_adapter(ws, name, eval_qa=eval_qa, merged_gguf=merged_path, max_new=max_new, log=log, cancel=cancel)
+        return vfc.verify_adapter(
+            ws, name, eval_qa=eval_qa, merged_gguf=merged_path,
+            max_new=max_new, engine=engine, log=log, cancel=cancel,
+        )
 
     return job_response(start_job(_run_verify, title=f"verifying adapter '{name}'", stoppable=True))
 

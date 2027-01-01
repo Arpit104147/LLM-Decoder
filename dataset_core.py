@@ -215,6 +215,10 @@ GENERAL_ANCHOR_PAIRS: tuple[tuple[str, str], ...] = (
     ("Fix the grammar in this sentence: 'She go to school every days.'", "She goes to school every day."),
     ("What is the opposite of the word 'ancient'?", "The opposite of 'ancient' is 'modern'."),
     ("Solve for x: 2x + 4 = 10.", "Subtract 4 from both sides to get 2x = 6, then divide by 2 to get x = 3."),
+    ("What is the boiling point of water at sea level?", "Water boils at 100 degrees Celsius (212 degrees Fahrenheit) at sea level."),
+    ("Give one tip for staying focused while studying.", "Work in short, distraction-free blocks of 25 minutes followed by a brief break."),
+    ("What does HTTP stand for?", "HTTP stands for Hypertext Transfer Protocol."),
+    ("Write a short polite thank-you message to a colleague.", "Thank you so much for your help on this project — I really appreciate your time and support."),
 )
 
 
