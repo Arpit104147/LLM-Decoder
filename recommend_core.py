@@ -17,6 +17,7 @@ Outputs an exact, deterministic, explainable plan:
 """
 from __future__ import annotations
 
+import gc
 import math
 from pathlib import Path
 from typing import Any
@@ -67,17 +68,43 @@ def inspect_base_weights(ws: str, which: str = "edited") -> dict[str, Any]:
     n_layer = int(meta.get(f"{arch}.block_count") or 0)
     hidden = int(meta.get(f"{arch}.embedding_length") or 0)
 
-    n_params = sum(int(e["n_elements"]) for e in man if not e["name"].startswith(("v.", "a.", "mm.")))
-    total_bytes = sum(int(ot[e["orig"]].n_bytes) for e in man if e["source"] == "original" and e["orig"] in ot)
-    bpw = round(8.0 * total_bytes / max(1, n_params), 2)
+    n_params = 0
+    total_bytes = 0
+    layer_params = 0
+    layer_bytes = 0
+    layer_type_counts: dict[str, int] = {}
+    embedding_quant: str | None = None
 
-    if bpw <= 3.0:
+    for e in man:
+        name = e["name"]
+        if name.startswith(("v.", "a.", "mm.")):
+            continue
+        nel = int(e["n_elements"])
+        n_params += nel
+        rt = ot.get(e["orig"]) if e["source"] == "original" else None
+        nb = int(rt.n_bytes) if rt is not None else int(nel * 4)
+        total_bytes += nb
+        tname = rt.tensor_type.name if rt is not None else str(e.get("type") or "F32")
+        if name == "token_embd.weight":
+            embedding_quant = tname
+        if name.startswith("blk.") and name.endswith(".weight") and len(e.get("numpy_shape") or ()) >= 2:
+            if not any(tag in name for tag in ("_norm.", ".scale", ".input_scale")):
+                layer_params += nel
+                layer_bytes += nb
+                layer_type_counts[tname] = layer_type_counts.get(tname, 0) + nel
+
+    bpw = round(8.0 * total_bytes / max(1, n_params), 2)
+    layer_bpw = round(8.0 * layer_bytes / max(1, layer_params), 2) if layer_params > 0 else bpw
+    dominant_layer_quant = max(layer_type_counts, key=layer_type_counts.get) if layer_type_counts else "F32"
+
+    # Classify model quantization from the transformer layers (not skewed by huge Q8_0 embeddings)
+    if layer_bpw <= 3.0:
         qclass, q_lr = "ultra_low", 0.50
-    elif bpw <= 5.0:
+    elif layer_bpw <= 5.0:
         qclass, q_lr = "4bit", 0.65
-    elif bpw <= 9.5:
+    elif layer_bpw <= 9.5:
         qclass, q_lr = "8bit", 0.85
-    elif bpw <= 18.0:
+    elif layer_bpw <= 18.0:
         qclass, q_lr = "fp16", 1.00
     else:
         qclass, q_lr = "fp32", 1.00
@@ -117,6 +144,15 @@ def inspect_base_weights(ws: str, which: str = "edited") -> dict[str, Any]:
     device = "cuda" if (TORCH_OK and torch.cuda.is_available()) else "cpu"
     quant_types = sorted({str(t) for t in (info.get("tensor_types") or [])})
 
+    ratios = [float(x["outlier_ratio"]) for x in layer_norms if x.get("outlier_ratio") is not None]
+    max_outlier_ratio = round(max(ratios), 2) if ratios else 1.0
+    if max_outlier_ratio > 15.0:
+        outlier_lr_factor = 0.75
+    elif max_outlier_ratio > 10.0:
+        outlier_lr_factor = 0.88
+    else:
+        outlier_lr_factor = 1.00
+
     return {
         "architecture": arch,
         "model_name": str(info.get("model_name") or ws),
@@ -124,8 +160,13 @@ def inspect_base_weights(ws: str, which: str = "edited") -> dict[str, Any]:
         "n_layers": n_layer,
         "hidden_size": hidden,
         "bits_per_weight": bpw,
+        "layer_bits_per_weight": layer_bpw,
+        "dominant_layer_quant": dominant_layer_quant,
+        "embedding_quant": embedding_quant,
         "quant_class": qclass,
         "quant_lr_factor": q_lr,
+        "max_outlier_ratio": max_outlier_ratio,
+        "outlier_lr_factor": outlier_lr_factor,
         "quant_types": quant_types,
         "layer_norms": layer_norms,
         "pytorch_ok": pytorch_ok,
@@ -140,10 +181,10 @@ def inspect_base_weights(ws: str, which: str = "edited") -> dict[str, Any]:
 def _probe_pytorch(ws: str, source_examples: list[tuple[dsc.DatasetSourceSpec, list[dsc.CanonicalExample]]],
                    which: str, max_seq_len: int, log=print, cancel=None) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Run 1 cheap forward+output-hook backward pass per probe example to measure loss, sensitivity & conflicts."""
-    model, spec, tok, meta, _map, cache = lrc.load_quantized_base_model(
-        ws, which=which, cache_budget_mb=256, log=log
+    model, spec, tok, meta, _map, cache = lrc.acquire_base_model(
+        ws, which=which, cache_budget_mb=0, log=log
     )
-    device = next(model.parameters()).device
+    device = next((p.device for p in model.parameters()), torch.device("cpu"))
     n_layer = int(spec.num_hidden_layers)
     model.eval()
     if hasattr(model.model, "gradient_checkpointing"):
@@ -184,26 +225,14 @@ def _probe_pytorch(ws: str, source_examples: list[tuple[dsc.DatasetSourceSpec, l
                     # Enable grad on embedding output without attaching grads to base weights
                     emb = model.model.embed_tokens(x).detach().requires_grad_(True)
                     hidden = model.model(inputs_embeds=emb)
-                    logits = model.lm_head(hidden)
-                    if spec.logit_scale != 1.0:
-                        logits = logits * float(spec.logit_scale)
-                    if spec.final_logit_softcapping > 0:
-                        cap = float(spec.final_logit_softcapping)
-                        logits = torch.tanh(logits / cap) * cap
-                    shift_logits = logits[:, :-1, :].contiguous()
-                    shift_labels = y[:, 1:].contiguous()
-                    loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)),
-                                           shift_labels.view(-1), ignore_index=-100)
+                    loss, miss_val, t_ids = lrc.masked_lm_head_loss(model, hidden, y, spec, return_top1_miss=True)
                     lv = float(loss.item())
                     if not math.isfinite(lv):
                         continue
-                    # Top-1 miss rate from exact same forward pass (0 extra compute!)
                     with torch.no_grad():
-                        valid = shift_labels.view(-1) != -100
-                        preds = shift_logits.view(-1, shift_logits.size(-1)).argmax(dim=-1)
-                        t_ids = shift_labels.view(-1)[valid]
                         if t_ids.numel() > 0:
-                            misses.append(float((preds[valid] != t_ids).float().mean().item()))
+                            if miss_val is not None:
+                                misses.append(float(miss_val))
                             for tid in t_ids.tolist():
                                 unique_targets.add(int(tid))
                             all_target_count += int(t_ids.numel())
@@ -252,6 +281,7 @@ def _probe_pytorch(ws: str, source_examples: list[tuple[dsc.DatasetSourceSpec, l
                 "kind": exs[0].kind if exs else "qa",
                 "n_probed": n_ok,
                 "mean_loss": round(mean_loss, 4),
+                "bits_per_token": round(mean_loss / math.log(2.0), 2),
                 "perplexity": round(ppl, 2),
                 "top1_miss_rate": round(miss_rate, 4),
                 "mean_tokens": round(mean_toks, 1),
@@ -285,7 +315,7 @@ def _probe_pytorch(ws: str, source_examples: list[tuple[dsc.DatasetSourceSpec, l
                     conflict[i, j] = conflict[j, i] = c
         return probes, conflict
     finally:
-        del cache, model
+        gc.collect()
 
 
 def _probe_numpy_fallback(ws: str, source_examples: list[tuple[dsc.DatasetSourceSpec, list[dsc.CanonicalExample]]],
@@ -337,6 +367,7 @@ def _probe_numpy_fallback(ws: str, source_examples: list[tuple[dsc.DatasetSource
             "kind": exs[0].kind if exs else "qa",
             "n_probed": n_ok,
             "mean_loss": round(mean_loss, 4),
+            "bits_per_token": round(mean_loss / math.log(2.0), 2),
             "perplexity": round(math.exp(min(20.0, mean_loss)), 2),
             "top1_miss_rate": round(float(np.mean(misses)) if misses else 0.5, 4),
             "mean_tokens": round(float(np.mean(total_toks)) if total_toks else 64.0, 1),
@@ -507,6 +538,7 @@ def compute_optimal_plan(
             "category": p["category"],
             "total_rows": avail_i,
             "mean_loss": p["mean_loss"],
+            "bits_per_token": p.get("bits_per_token", round(float(p["mean_loss"]) / math.log(2.0), 2)),
             "perplexity": p["perplexity"],
             "top1_miss_rate": p["top1_miss_rate"],
             "top_layers": p.get("top_layers", []),
@@ -519,14 +551,34 @@ def compute_optimal_plan(
 
     # Optimal hyperparameters
     mean_loss_mix = float(sum(p_opt[i] * float(probes[i]["mean_loss"]) for i in range(K)))
+    outlier_lr_factor = float(weight_profile.get("outlier_lr_factor") or 1.0)
+    max_outlier_ratio = float(weight_profile.get("max_outlier_ratio") or 1.0)
     if D <= 1024:
         rank = 4 if preset == "fast" else (8 if mean_loss_mix < 2.2 else 16)
     elif D <= 2560:
         rank = 16 if preset == "thorough" else 8
     else:
         rank = 4 if preset == "fast" else 8
-    lr = _round_sig(2.0e-4 * math.sqrt(8.0 / rank) * q_lr_factor * ((1024.0 / max(512.0, float(D))) ** 0.25), 2)
+    lr = _round_sig(
+        2.0e-4 * math.sqrt(8.0 / rank) * q_lr_factor * outlier_lr_factor * ((1024.0 / max(512.0, float(D))) ** 0.25),
+        2,
+    )
     lr = float(np.clip(lr, 3e-5, 5e-4))
+
+    weight_notes: list[str] = []
+    if outlier_lr_factor < 1.0:
+        weight_notes.append(
+            f"Large weight outliers detected (ratio {max_outlier_ratio:.1f}×) — learning rate automatically lowered "
+            f"by {round((1.0 - outlier_lr_factor) * 100)}% for stability."
+        )
+    emb_q = weight_profile.get("embedding_quant")
+    dom_q = weight_profile.get("dominant_layer_quant")
+    dom_bpw = weight_profile.get("layer_bits_per_weight") or weight_profile.get("bits_per_weight")
+    if emb_q and dom_q and emb_q != dom_q:
+        weight_notes.append(
+            f"Mixed quantization detected: transformer layers are {dom_q} ({dom_bpw} bpw) while embeddings are "
+            f"{emb_q}; LR calibrated to layer precision."
+        )
 
     # Aggregate layer sensitivity
     g_mix = np.zeros(L, dtype=np.float64)
@@ -561,6 +613,7 @@ def compute_optimal_plan(
         "val_ratio": 0.15 if m_opt >= 32 else 0.0,
         "sources": rec_sources,
         "conflicts": conflicts_out,
+        "weight_notes": weight_notes,
         "weight_profile": weight_profile,
         "lora_hyperparams": {
             "rank": int(rank),

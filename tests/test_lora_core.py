@@ -174,6 +174,148 @@ class TestLoraCore(unittest.TestCase):
                 # Untouched tensor MUST be byte-for-byte identical
                 self.assertTrue(np.array_equal(orig_emb, merged_emb))
 
+    def test_detect_turn_end_ids_gemma3_and_chatml(self):
+        class _FakeTok:
+            eos_id = 1
+            bos = None
+            def __init__(self, mapping, stop_set):
+                self._m = mapping
+                self._s = stop_set
+            def encode(self, text, special=True):
+                out = []
+                i = 0
+                while i < len(text):
+                    matched = False
+                    for tok_s, tid in sorted(self._m.items(), key=lambda kv: -len(kv[0])):
+                        if text.startswith(tok_s, i):
+                            out.append(tid)
+                            i += len(tok_s)
+                            matched = True
+                            break
+                    if not matched:
+                        out.append(50)
+                        i += 1
+                return out
+            def is_stop(self, tid):
+                return tid in self._s
+
+        gemma_tpl = (
+            "{% for m in messages %}<start_of_turn>{{ 'model' if m['role'] == 'assistant' else m['role'] }}\n"
+            "{{ m['content'] }}<end_of_turn>\n{% endfor %}"
+            "{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}"
+        )
+        g_tok = _FakeTok({"<end_of_turn>": 106, "\n": 107, "<start_of_turn>": 105, "5": 99}, {1, 106})
+        g_meta = {"tokenizer.chat_template": gemma_tpl, "tokenizer.ggml.bos_token_id": 2, "tokenizer.ggml.eos_token_id": 1}
+        self.assertEqual(lrc._detect_turn_end_ids(g_tok, g_meta), [106])
+        ex = dsc.CanonicalExample(
+            ex_id="g:0", source_id="g", category="Math", kind="qa",
+            messages=[{"role": "user", "content": "2+3?"}, {"role": "assistant", "content": "5"}],
+        )
+        ids, lbls = lrc.encode_example(g_tok, g_meta, ex, 64)
+        self.assertEqual(ids[-1], 106)
+        self.assertEqual(lbls[-1], 106)
+
+        chatml_tpl = (
+            "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        )
+        c_tok = _FakeTok({"<|im_end|>": 200, "\n": 198, "<|im_start|>": 199, "5": 99}, {200})
+        c_meta = {"tokenizer.chat_template": chatml_tpl, "tokenizer.ggml.eos_token_id": 1}
+        self.assertEqual(lrc._detect_turn_end_ids(c_tok, c_meta), [200])
+
+    def test_masked_lm_head_loss_matches_full_logits(self):
+        torch.manual_seed(0)
+        B, T, D, V = 2, 7, 16, 100
+        hidden = torch.randn(B, T, D, requires_grad=True)
+        labels = torch.tensor([[-100, -100, 3, 5, 7, -100, 9], [-100, 2, -100, 4, 6, 8, 1]], dtype=torch.long)
+
+        class _M(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(D, V, bias=False)
+
+        m = _M()
+        spec = mock.Mock(vocab_size=V, logit_scale=1.0, final_logit_softcapping=0.0)
+        full_logits = m.lm_head(hidden)
+        ref = F.cross_entropy(full_logits[:, :-1, :].reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100)
+        got, miss, t_ids = lrc.masked_lm_head_loss(m, hidden, labels, spec, return_top1_miss=True)
+        self.assertLess(float((got - ref).abs().item()), 1e-6)
+        self.assertEqual(int(t_ids.numel()), 9)
+        self.assertIsNotNone(miss)
+
+        # Force chunked path by pretending vocab is huge
+        spec_big = mock.Mock(vocab_size=4 * 1024 * 1024, logit_scale=1.0, final_logit_softcapping=0.0)
+        got_c, miss_c, _ = lrc.masked_lm_head_loss(m, hidden, labels, spec_big, return_top1_miss=True)
+        self.assertLess(float((got_c - ref).abs().item()), 1e-6)
+        self.assertAlmostEqual(miss_c, miss, places=6)
+
+    def test_compact_bf16_embedding_and_lm_head(self):
+        torch.manual_seed(1)
+        w_f32 = torch.randn(256, 32) * 0.05
+        w_bf16 = w_f32.to(torch.bfloat16)
+        emb = lrc._CompactEmbedding(w_bf16)
+        head = lrc._CompactLMHead(w_bf16)
+        self.assertEqual(emb.weight.element_size(), 2)
+        x_ids = torch.tensor([[1, 5, 9, 12]], dtype=torch.long)
+        h = emb(x_ids).detach().requires_grad_(True)
+        self.assertEqual(h.dtype, torch.float32)
+        lg = head(h)
+        self.assertEqual(lg.dtype, torch.float32)
+        loss = lg.pow(2).mean()
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertIsNotNone(h.grad)
+
+    def test_warm_base_model_reuse_and_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_reuse.gguf", quant="Q8_0")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                try:
+                    b1 = lrc.acquire_base_model(ws, which="original", cache_budget_mb=0, log=lambda m: None)
+                    b2 = lrc.acquire_base_model(ws, which="original", cache_budget_mb=0, log=lambda m: None)
+                    self.assertIs(b1[0], b2[0])
+                    res = lrc.release_base_model()
+                    self.assertTrue(res["freed"])
+                    self.assertIsNone(lrc._LOADED_BASE["bundle"])
+                finally:
+                    lrc.release_base_model()
+
+    def test_streaming_lora_merge_matches_dense_merge(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_stream.gguf", quant="Q8_0")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                adir = lrc.adapters_dir(ws) / "sm"
+                adir.mkdir(parents=True, exist_ok=True)
+                rng = np.random.default_rng(7)
+                a = (rng.standard_normal((4, 96)) * 0.05).astype(np.float32)
+                b = (rng.standard_normal((64, 4)) * 0.05).astype(np.float32)
+                np.savez(adir / "adapter_weights.npz", n=np.array(1), rank=np.array(4), scale=np.array(1.0, np.float32),
+                         tensor0=np.array("blk.0.attn_output.weight"), lora_a0=a, lora_b0=b)
+                (adir / "adapter_meta.json").write_text(json.dumps({"name": "sm", "arch": "llama", "rank": 4}), encoding="utf-8")
+                lrc.apply_lora_to_workspace(ws, "sm", computed_name="sm_patch")
+
+                # Streamed export (pure lora_v1 path)
+                p_stream = tmp_path / "streamed.gguf"
+                logs = []
+                core.export_gguf(ws, out_path=p_stream, log=logs.append, exact=False, record=False)
+                self.assertTrue(any("LoRA adapter merge" in ln and "streamed" in ln for ln in logs))
+
+                # Dense reference export (force _apply_all_edits by writing a trivial script)
+                (core.workspace_dir(ws) / "edit_weights.py").write_text("def edit(w):\n    pass\n", encoding="utf-8")
+                p_dense = tmp_path / "dense.gguf"
+                core.export_gguf(ws, out_path=p_dense, log=lambda m: None, exact=False, record=False)
+
+                r_s = GGUFReader(p_stream)
+                r_d = GGUFReader(p_dense)
+                ts = next(t for t in r_s.tensors if t.name == "blk.0.attn_output.weight")
+                td_ = next(t for t in r_d.tensors if t.name == "blk.0.attn_output.weight")
+                self.assertTrue(np.array_equal(ts.data, td_.data))
+                self.assertEqual(ts.tensor_type.name, "Q8_0")
+
     def test_q8_0_adapter_succeeds_when_rank_32_aligned(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

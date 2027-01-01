@@ -27,7 +27,7 @@
       epochs: 2,
       grad_accum_steps: 8,
       max_seq_len: 384,
-      cache_budget_mb: 512,
+      cache_budget_mb: 0,
       export_dtype: "F16",
     },
     surg: {
@@ -329,6 +329,7 @@
                 <option value="thorough" ${SG.preset === "thorough" ? "selected" : ""}>Thorough (best quality)</option>
               </select>
             </label>
+            <button class="sm" id="sgFreeRamBtn" ${SG.runningJid ? "disabled" : ""} title="Unload the cached base model and free RAM">Free RAM</button>
             <button class="primary" id="sgRecBtn" ${!SG.sources.length || SG.runningJid ? "disabled" : ""}>Recommend Optimal Mix</button>
           </div>
         </div>
@@ -342,17 +343,18 @@
             <div class="sg-pills">
               <span class="sg-pill ok">Best mode: <b>${rec.recommended_mode === "lora" ? "LoRA Adapter" : "Surgical Weight Fix"}</b></span>
               <span class="sg-pill">Recommended total: <b>${rec.total_samples}</b> rows</span>
-              <span class="sg-pill">Model: <b>${esc(rec.weight_profile.quant_types.join("+") || rec.weight_profile.quant_class)}</b> (${rec.weight_profile.bits_per_weight} bits/wt)</span>
+              <span class="sg-pill">Model: <b>${esc(rec.weight_profile.dominant_layer_quant || rec.weight_profile.quant_class)}</b> (${rec.weight_profile.layer_bits_per_weight || rec.weight_profile.bits_per_weight} bits/wt)</span>
               <span class="sg-pill">Rank <b>${rec.lora_hyperparams.rank}</b> · LR <b>${rec.lora_hyperparams.learning_rate}</b> · Epochs <b>${rec.lora_hyperparams.epochs}</b></span>
             </div>
             <p class="small">${esc(rec.mode_reason)}</p>
+            ${(rec.weight_notes || []).map(n => `<div class="sg-pill" style="display:block;border-radius:var(--radius);margin:4px 0">${esc(n)}</div>`).join("")}
             ${(rec.conflicts || []).map(c => `<div class="sg-pill warn" style="display:block;border-radius:var(--radius);margin:4px 0">${esc(c.warning)}</div>`).join("")}
             <table class="t" style="margin-top:8px">
               <thead><tr><th>Category</th><th>Model loss</th><th>Missed tokens</th><th>Use from dataset</th><th>Mix share</th><th>Why</th></tr></thead>
               <tbody>
                 ${rec.sources.map(s => `<tr>
                   <td><b>${esc(s.category)}</b> ${s.is_anchor ? `<span class="sg-pill">anchor</span>` : ""}</td>
-                  <td class="mono">${s.mean_loss.toFixed(2)}</td>
+                  <td class="mono">${s.mean_loss.toFixed(2)}${s.bits_per_token != null ? ` <span class="small muted">(${s.bits_per_token.toFixed(1)} b/tok)</span>` : ""}</td>
                   <td class="mono">${Math.round(s.top1_miss_rate * 100)}%</td>
                   <td class="mono">${s.recommended_take_pct.toFixed(2)}%</td>
                   <td class="mono"><b>${s.recommended_mix_pct.toFixed(1)}%</b> (${s.recommended_samples})</td>
@@ -398,7 +400,7 @@
               <div class="sg-field"><label>Target layers (e.g. all or 20-29)</label><input id="sgLoraLayers" value="${esc(Array.isArray(SG.lora.target_layers) ? SG.lora.target_layers.join(",") : SG.lora.target_layers)}"></div>
               <div class="sg-field"><label>Max sequence length</label><input id="sgLoraSeq" type="number" min="32" max="2048" value="${SG.lora.max_seq_len}"></div>
               <div class="sg-field"><label>Grad accumulation steps</label><input id="sgLoraAccum" type="number" min="1" max="64" value="${SG.lora.grad_accum_steps}"></div>
-              <div class="sg-field"><label>Weight cache budget (MB)</label><input id="sgLoraCache" type="number" min="64" max="4096" value="${SG.lora.cache_budget_mb}"></div>
+              <div class="sg-field"><label>Weight cache budget (MB, 0 = auto)</label><input id="sgLoraCache" type="number" min="0" max="4096" value="${SG.lora.cache_budget_mb}"></div>
               <div class="sg-field"><label>Adapter file format</label>
                 <select id="sgLoraDtype">
                   <option value="F16" ${SG.lora.export_dtype === "F16" ? "selected" : ""}>F16 (recommended, easiest)</option>
@@ -610,6 +612,13 @@
     if (el("sgNormBtn")) el("sgNormBtn").onclick = normalizeTo100;
     if (el("sgEqBtn")) el("sgEqBtn").onclick = equalSplit;
     if (el("sgPreset")) el("sgPreset").onchange = e => SG.preset = e.target.value;
+
+    if (el("sgFreeRamBtn")) el("sgFreeRamBtn").onclick = async () => {
+      try {
+        const res = await api("POST", wsUrl("/surgery/free-memory"), {});
+        toast(`Memory freed${res.rss_mb != null ? ` (RSS: ${res.rss_mb.toFixed(0)} MB)` : ""}`);
+      } catch (e) { toast(e.message, true); }
+    };
 
     if (el("sgRecBtn")) el("sgRecBtn").onclick = async () => {
       try {

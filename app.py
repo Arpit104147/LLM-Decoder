@@ -1378,6 +1378,14 @@ def surgery_lora_delete(ws, name):
         return err(str(e), 400)
 
 
+@app.post("/api/ws/<ws>/surgery/free-memory")
+@when_idle
+def surgery_free_memory(ws):
+    ws_dir(ws)
+    tc.unload()
+    return jsonify(lrc.release_base_model())
+
+
 @app.post("/api/ws/<ws>/surgery/lora/<name>/export-adapter")
 def surgery_lora_export(ws, name):
     ws_dir(ws)

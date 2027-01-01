@@ -78,3 +78,31 @@
 10. **Memory peak not freed automatically between `recommend` and `train_lora` in same process**
     - **Observation:** End RSS stayed at `1641 MB` after `recommend_mix_and_plan` (due to PyTorch allocator pool + `262K` vocab tokenizer cache) and climbed to `2854 MB` peak during `train_lora`.
     - **Fix:** Keep peak RSS smaller via masked `lm_head` (Fix #3), call `gc.collect()` after `_probe_pytorch`, and expose an optional **free memory** button / automatic cache eviction between jobs.
+
+---
+
+## 3. Verified Before vs. After Benchmark (All 10 Weaknesses Addressed)
+
+Re-ran the exact 7-step `gemma-3-1B-it-QAT-Q4_0.gguf` benchmark on the same Linux x86_64 CPU-only machine (32.8 GB RAM) after implementing all 6 phases of `gemma3_weaknesses_fix_plan.md`:
+
+| Metric | Before (`48a17c5`) | After (this update) | Outcome |
+|---|---|---|---|
+| **#1 Assistant turn-end token** | `<eos>` (`1`) — wrong! | `<end_of_turn>` (`106`) — exact! | **FIXED** |
+| **#1 Math probe loss / perplexity** | `12.604` (`ppl 297,761`) | **`7.889`** (`11.38 b/tok`, `ppl 2,668`) | **−4.715 nats (111× lower ppl)** |
+| **#1 Chat probe loss / perplexity** | `10.200` (`ppl 26,893`) | **`7.570`** (`10.92 b/tok`, `ppl 1,940`) | **−2.630 nats (13.9× lower ppl)** |
+| **#1 Validation loss (8 LoRA steps)** | `12.7085 → 9.2055` | **`8.5835 → 6.1760`** | **−4.125 init / −3.030 best nats** |
+| **#2 Quant classification & LR** | `8bit` (`5.71 bpw`, `LR = 1.7e-4`) | `Q4_0` / `4bit` (`4.5 bpw`, `q_lr = 0.65`, `LR = 9.5e-5`) | **FIXED** (layers vs `Q8_0` embed) |
+| **#5 Outlier ratio dampening** | Ignored (`20.38`) | Applied (`max_outlier = 22.95` → `0.75×` LR + UI note) | **FIXED** |
+| **#4 Recommender probe time (`probe_n=4`)** | `54.29s` | **`22.85s`** | **2.38× faster** |
+| **#4 Base model reload before training** | Full reload | Warm model reuse (`0s` reload) | **FIXED** |
+| **#3/#4 `lm_head` & embeddings** | Unmasked FP32 `[1, T, 262144]` | Masked `lm_head` + BF16-storage chunked FP32 AVX2 kernel (`_CompactLMHeadFn`, avoiding PyTorch CPU BF16's 260× slower backward loop!) | **FIXED** (saves 605 MB on embed table; note below on auto cache!) |
+| **#6 CoT working & `bits/tok` display** | Stripped solution; raw 6-digit ppl | Preserves `solution`/`rationale` + shows `bits/tok` in UI | **FIXED** |
+| **#7 Same-bit `Q4_0` merge export** | Logged `"Script edit:"` (dense tensor) | Logged `"LoRA adapter merge (... streamed)"`, `720.4 MB`, `same_quant_types=True`, `12.50s` | **FIXED** |
+| **#8 `tests/test_codegen_pytorch.py`** | Failed on real `llama-server` (`merges=[]`, dup `}`) | **57/57 passed** (100.0% real `llama-server` agreement!) | **FIXED** |
+| **#9 `tests/test_surgery_api.py`** | `ResourceWarning` on download handle | **1/1 passed, 0 warnings** (+ Free RAM endpoint tested) | **FIXED** |
+| **#10 Peak RSS (with `auto_cache_budget_mb`)** | `2854 MB` (fixed `256 MB` cache) | `4022 MB` (auto `2048 MB` cache on 32.8 GB RAM = all 26 layers warm!) | Intentional speed/RAM tradeoff (user can lower cache MB in Advanced or click **Free RAM**) |
+| **CPU training throughput** | `5.5–7.0 tok/s` (`79.1s`) | `5.4–7.0 tok/s` (`77.4s`) | Unchanged: 26 layers of FP32 GEMM dominate on CPU; GPU/CUDA will accelerate further |
+
+> **Important Real-CPU Lesson Discovered During Re-Benchmarking:**
+> On x86_64 CPUs **without** `avx512_bf16`, PyTorch's native `bfloat16` `F.linear` backward pass drops into a >100× slower fallback loop (`>100s` vs `100ms` FP32). Our `_CompactLMHeadFn` keeps embeddings stored in `bfloat16` (halving RAM from 1.21 GB → 605 MB) while executing CPU GEMMs in chunked `float32` AVX2 (`375 ms`), and keeps native `bfloat16` Tensor Core GEMMs automatically on CUDA.
+

@@ -1789,6 +1789,7 @@ def _apply_all_edits(d, ot, man, log=print, extra_computed=()):
                 mod.edit(w)
         except Exception:
             raise RuntimeError("edit_weights.py failed:\n" + traceback.format_exc(limit=-3))
+    lora_merged = set()
     for p in patches:                                  # Fix answers / LoRA factored patches: added last
         for entry in read_computed_entries(p):
             if entry[0] == "lora":
@@ -1798,11 +1799,11 @@ def _apply_all_edits(d, ot, man, log=print, extra_computed=()):
                 arr = w[name]
                 if arr.ndim != 2 or la.ndim != 2 or lb.ndim != 2 or lb.shape[0] != arr.shape[0] or la.shape[1] != arr.shape[1] or lb.shape[1] != la.shape[0]:
                     raise RuntimeError(f"Computed adapter {p.stem} doesn't fit {name} {arr.shape} (the model changed?)")
-                # Chunked row add avoids allocating a temporary float64 matrix on huge projections
                 delta = (lb.astype(np.float32) @ la.astype(np.float32))
                 arr += delta.astype(arr.dtype, copy=False)
                 del delta
-                log(f"Computed adapter {p.stem}: {name} (rank {la.shape[0]})")
+                lora_merged.add(name)
+                log(f"LoRA adapter merge ({p.stem}): {name} (rank {la.shape[0]})")
             else:
                 _, name, expert, cols, delta = entry
                 if name not in w:
@@ -1819,7 +1820,8 @@ def _apply_all_edits(d, ot, man, log=print, extra_computed=()):
         diff = int(np.count_nonzero(dmask))
         if diff:
             if name not in edits:
-                log(f"Script edit: {name} ({diff} numbers)")
+                kind_lbl = "LoRA adapter merge" if name in lora_merged else "Script edit"
+                log(f"{kind_lbl}: {name} ({diff:,} numbers)")
             counts[name] = diff
             newp[name] = _new_part_full(w._e[name], dmask)
             modified.add(name)
@@ -2016,10 +2018,10 @@ def _diff_count(a, b):
     return int(np.count_nonzero(~((a == b) | (np.isnan(a) & np.isnan(b)))))
 
 
-def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None):
-    """Write one modified tensor (grid edits `ed` = {flat index: value}) WITHOUT loading it whole: it is
-    processed a few million numbers at a time into a temporary file next to the export. For a tensor that
-    keeps its quantized type, only the rows holding edits are decoded and only the edited blocks re-encoded.
+def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None, lora_patches=None):
+    """Write one modified tensor (grid edits `ed` = {flat index: value} and/or row-chunked `lora_patches`)
+    WITHOUT loading it whole: it is processed a few million numbers at a time into a temporary file next to
+    the export. For a tensor that keeps its quantized type, only the rows/blocks holding edits are re-encoded.
     Returns (array for the writer, raw dtype or None, written type name, note, values that differ in the file)."""
     rows, cols, base, t = _row_source(d, ot, e)
     shape = tuple(int(x) for x in e["numpy_shape"])
@@ -2041,6 +2043,11 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None):
             for r in edit_rows[lo:hi]:
                 c, v = by_row[r]
                 chunk[r - r0, c] = v
+        if lora_patches:
+            chunk = np.array(chunk, dtype=np.float32, copy=True)
+            r1 = r0 + len(chunk)
+            for la, lb in lora_patches:
+                chunk += lb[r0:r1].astype(np.float32) @ la.astype(np.float32)
         return chunk
 
     def temp(dtype, tshape):
@@ -2074,6 +2081,31 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None):
     nb = cols // bs
     keep = (t is not None and t.tensor_type == tt and t.data.dtype == np.uint8 and natural_shape(t) == shape)
     if keep:
+        if lora_patches:
+            # Stream row chunks for LoRA merge: never materialize the full tensor in FP32
+            out = temp(np.uint8, t.data.shape)
+            flat, raw = out.reshape(rows, nb * ts), t.data.reshape(rows, nb * ts)
+            k = 0
+            for r0 in range(0, rows, step):
+                r1 = min(rows, r0 + step)
+                b = base(r0, r1).astype(np.float32, copy=False)
+                cur = with_edits(b, r0).astype(np.float32, copy=False)
+                blk = (~((cur == b) | (np.isnan(cur) & np.isnan(b)))).reshape(r1 - r0, nb, bs).any(-1)
+                if blk.any():
+                    enc = _quantize_blocks(cur.reshape(r1 - r0, nb, bs)[blk], tt)
+                    chunk_raw = np.array(raw[r0:r1], copy=True).reshape(r1 - r0, nb, ts)
+                    chunk_raw[blk] = enc
+                    flat[r0:r1] = chunk_raw.reshape(r1 - r0, nb * ts)
+                    k += int(blk.sum())
+                    if count:
+                        stored += _diff_count(_decode(flat[r0:r1], tt).reshape(r1 - r0, cols), b)
+                else:
+                    flat[r0:r1] = raw[r0:r1]
+            out.flush()
+            if k == 0:
+                return t.data, tt, tt.name, "unchanged", 0
+            return (out, tt, tt.name, f"re-encoded {k:,} of {rows * nb:,} blocks (streamed LoRA merge)",
+                    stored if count else None)
         # re-encode ONLY the blocks that contain an edit; every other block keeps its original bytes
         patches, k = [], 0
         for r in edit_rows:
@@ -2179,8 +2211,30 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
     check_layer_count(user_meta, man, orig_vals, list(ot))
     log(f"Metadata: {len(mdiff['changed'])} changed, {len(mdiff['added'])} added, {len(mdiff['removed'])} removed")
 
-    # 2) grid/CSV edits + 3) edit_weights.py
-    w, edits, modified, counts, newp = _apply_all_edits(d, ot, man, log=log, extra_computed=extra_computed)
+    # 2) grid/CSV edits + 3) edit_weights.py / computed patches (stream pure lora_v1 merges in row chunks!)
+    patches_all = computed_patches(d) + [Path(p) for p in extra_computed]
+    lora_by_tensor = {}
+    pure_lora_stream = False
+    if patches_all and not script_has_code(d):
+        parsed_entries = [(p, read_computed_entries(p)) for p in patches_all]
+        if all(e_[0] == "lora" for _p, ents in parsed_entries for e_ in ents):
+            pure_lora_stream = True
+            edits, counts, newp = _grid_edits(d, ot, man, log)
+            w = Weights(d, ot, man)
+            modified = set(edits) | {e["name"] for e in man if e["source"] != "original"}
+            for p, ents in parsed_entries:
+                for _kind, name, _ex, la, lb in ents:
+                    if name not in w:
+                        raise RuntimeError(f"Computed adapter {p.stem}: no tensor named {name!r}")
+                    shape = tuple(w._e[name]["numpy_shape"])
+                    if len(shape) != 2 or la.ndim != 2 or lb.ndim != 2 or lb.shape[0] != shape[0] or la.shape[1] != shape[1] or lb.shape[1] != la.shape[0]:
+                        raise RuntimeError(f"Computed adapter {p.stem} doesn't fit {name} {shape} (the model changed?)")
+                    lora_by_tensor.setdefault(name, []).append((la, lb))
+                    modified.add(name)
+                    counts[name] = int(shape[0] * shape[1])
+                    log(f"LoRA adapter merge ({p.stem}): {name} (rank {la.shape[0]}, streamed)")
+    if not pure_lora_stream:
+        w, edits, modified, counts, newp = _apply_all_edits(d, ot, man, log=log, extra_computed=extra_computed)
 
     def target_of(e):
         if exact and quant_type(e["type"]) not in (QT.F32, QT.F64, *INT_TYPES):
@@ -2238,7 +2292,8 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
                 else:
                     log(f"Encoding {e['name']} …")
                     data, raw, tname, note, n = _stream_tensor(d, ot, e, edits.get(e["name"], {}), target,
-                                                               tmp_files, orig_type)
+                                                               tmp_files, orig_type,
+                                                               lora_patches=lora_by_tensor.get(e["name"]))
                 if target != e["type"]:
                     note = f"kept your exact values: stored as {tname} instead of {e['type']}"
                 writer.add_tensor(e["name"], data, raw_dtype=raw)

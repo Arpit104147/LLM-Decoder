@@ -116,8 +116,8 @@ def write_smollm2_mini_gguf(path: Path, quant: str = "Q8_0") -> tuple[Path, dict
     enc = {b: c for c, b in ic_byte_dec().items()}
     raw_bytes = (
         [bytes([b]) for b in range(0x20, 0x7F)]
-        + [b"\n", b"\t"]
-        + ['{"name":'.encode(), '"mars"'.encode(), '"venus"'.encode(), "}".encode(),
+        + [b"\n", b"\t", b"ab"]
+        + ['{"name":'.encode(), '"mars"'.encode(), '"venus"'.encode(), "}\n".encode(),
            "123".encode(), "true".encode(), ", ".encode(), "café ☕ 🚀 नमस्ते".encode("utf-8")]
     )
     toks = ["".join(enc[b] for b in rb) for rb in raw_bytes] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
@@ -126,7 +126,7 @@ def write_smollm2_mini_gguf(path: Path, quant: str = "Q8_0") -> tuple[Path, dict
     w.add_tokenizer_pre("smollm")
     w.add_token_list(toks)
     w.add_token_types(types)
-    w.add_token_merges([])
+    w.add_token_merges(["a b"])
     w.add_bos_token_id(len(toks) - 2)
     w.add_eos_token_id(len(toks) - 1)
     w.add_add_bos_token(False)

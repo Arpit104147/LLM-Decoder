@@ -83,6 +83,49 @@ class TestRecommendCore(unittest.TestCase):
         self.assertEqual(len(plan["conflicts"]), 1)
         self.assertIn("opposite directions", plan["conflicts"][0]["warning"])
 
+    def test_mixed_quant_dominant_layer_classification(self):
+        fake_man = [
+            {"name": "token_embd.weight", "orig": "token_embd.weight", "source": "original",
+             "n_elements": 10_000_000, "numpy_shape": [10000, 1000], "type": "Q8_0"},
+            {"name": "blk.0.ffn_down.weight", "orig": "blk.0.ffn_down.weight", "source": "original",
+             "n_elements": 10_000_000, "numpy_shape": [1000, 10000], "type": "Q4_0"},
+        ]
+        emb_rt = mock.Mock(n_bytes=int(10_000_000 * 8.5 / 8), tensor_type=mock.Mock(name="Q8_0"))
+        emb_rt.tensor_type.name = "Q8_0"
+        lyr_rt = mock.Mock(n_bytes=int(10_000_000 * 4.5 / 8), tensor_type=mock.Mock(name="Q4_0"))
+        lyr_rt.tensor_type.name = "Q4_0"
+        fake_ot = {"token_embd.weight": emb_rt, "blk.0.ffn_down.weight": lyr_rt}
+        fake_info = {"gguf_path": "/tmp/fake.gguf", "model_name": "Mixed", "tensor_types": ["Q4_0", "Q8_0"]}
+        fake_meta = {"general.architecture": "llama", "llama.block_count": 1, "llama.embedding_length": 1000}
+        with mock.patch.object(core, "workspace_dir", return_value=Path("/tmp")), \
+             mock.patch.object(core, "open_source", return_value=(fake_info, None, fake_ot)), \
+             mock.patch.object(core, "load_user_metadata", return_value=fake_meta), \
+             mock.patch.object(core, "load_manifest", return_value=fake_man), \
+             mock.patch.object(core, "full_tensor", return_value=np.ones((4, 4), dtype=np.float32)), \
+             mock.patch.object(rcc.cpt, "pytorch_supported", return_value={"supported": True, "reason": None}):
+            wp = rcc.inspect_base_weights("ws")
+            self.assertEqual(wp["dominant_layer_quant"], "Q4_0")
+            self.assertEqual(wp["embedding_quant"], "Q8_0")
+            self.assertEqual(wp["quant_class"], "4bit")
+            self.assertEqual(wp["quant_lr_factor"], 0.65)
+            self.assertGreater(wp["bits_per_weight"], 5.0)
+            self.assertLessEqual(wp["layer_bits_per_weight"], 5.0)
+
+    def test_outlier_ratio_dampens_lr(self):
+        probes = [
+            {"source_id": "a", "category": "Chat", "kind": "chat", "mean_loss": 2.0, "perplexity": 7.4,
+             "top1_miss_rate": 0.5, "mean_tokens": 60, "p90_tokens": 90, "mean_target_tokens": 20,
+             "vocab_diversity": 0.5, "layer_sensitivity": [1.0] * 12, "top_layers": [11], "total_rows": 500, "is_anchor": False},
+        ]
+        wp_clean = {**_fake_weight_profile(n_layers=12), "max_outlier_ratio": 5.0, "outlier_lr_factor": 1.0,
+                    "dominant_layer_quant": "Q4_0", "embedding_quant": "Q8_0", "layer_bits_per_weight": 4.5}
+        wp_out = {**wp_clean, "max_outlier_ratio": 20.4, "outlier_lr_factor": 0.75}
+        p_clean = rcc.compute_optimal_plan(wp_clean, probes, np.eye(1), preset="balanced")
+        p_out = rcc.compute_optimal_plan(wp_out, probes, np.eye(1), preset="balanced")
+        self.assertLess(p_out["lora_hyperparams"]["learning_rate"], p_clean["lora_hyperparams"]["learning_rate"])
+        self.assertTrue(any("outliers" in n.lower() for n in p_out["weight_notes"]))
+        self.assertTrue(any("mixed quantization" in n.lower() for n in p_out["weight_notes"]))
+
     def test_end_to_end_workspace_recommend(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

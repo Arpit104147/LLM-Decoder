@@ -298,6 +298,135 @@ if TORCH_OK:
             )
 
 
+_LARGE_EMB_FP32_BYTES = 128 * 1024 * 1024  # keep tiny test models F32; halve 150K-262K vocabs (1.21 GB -> 605 MB)
+
+if TORCH_OK:
+    class _CompactEmbedding(nn.Module):
+        """Frozen bfloat16 embedding table returning float32 activations (halves RAM on huge vocabs)."""
+
+        def __init__(self, weight_bf16: torch.Tensor):
+            super().__init__()
+            self.register_buffer("weight", weight_bf16, persistent=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return F.embedding(input_ids, self.weight).to(torch.float32)
+
+
+    class _CompactLMHeadFn(torch.autograd.Function):
+        """CPU-fast BF16-storage lm_head: avoids PyTorch's 260x slower CPU BF16 backward loop."""
+
+        @staticmethod
+        def forward(ctx, x, w_bf16):
+            ctx.save_for_backward(w_bf16)
+            ctx.x_shape = x.shape
+            ctx.x_dtype = x.dtype
+            x2 = x.reshape(-1, x.size(-1)).float()
+            chunk = 16384
+            outs = [F.linear(x2, w_bf16[i0: i0 + chunk].float()) for i0 in range(0, w_bf16.size(0), chunk)]
+            return torch.cat(outs, dim=-1).reshape(*x.shape[:-1], w_bf16.size(0))
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            (w_bf16,) = ctx.saved_tensors
+            go2 = grad_out.reshape(-1, grad_out.size(-1)).float()
+            chunk = 16384
+            gx = go2.new_zeros((go2.size(0), w_bf16.size(1)), dtype=torch.float32)
+            for i0 in range(0, w_bf16.size(0), chunk):
+                gx.add_(torch.matmul(go2[:, i0: i0 + chunk], w_bf16[i0: i0 + chunk].float()))
+            return gx.reshape(ctx.x_shape).to(ctx.x_dtype), None
+
+
+    class _CompactLMHead(nn.Module):
+        """Frozen bfloat16 lm_head sharing _CompactEmbedding.weight (fast on both CUDA Tensor Cores & CPU AVX2)."""
+
+        def __init__(self, weight_bf16: torch.Tensor, bias: torch.Tensor | None = None):
+            super().__init__()
+            self.register_buffer("weight", weight_bf16, persistent=False)
+            if bias is not None:
+                self.register_buffer("bias", bias, persistent=False)
+            else:
+                self.bias = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.is_cuda:
+                out = F.linear(x.to(self.weight.dtype), self.weight).to(torch.float32)
+            else:
+                out = _CompactLMHeadFn.apply(x, self.weight)
+            if self.bias is not None:
+                out = out + self.bias.to(device=out.device, dtype=torch.float32)
+            return out
+
+
+def auto_cache_budget_mb() -> int:
+    """Choose a safe LRU cache budget (~20% of available RAM, clamped [256, 2048] MB)."""
+    avail_bytes = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    avail_bytes = int(line.split()[1]) * 1024
+                    break
+    except Exception:
+        pass
+    if avail_bytes <= 0:
+        avail_bytes = int((core.total_ram() or 8e9) * 0.5)
+    mb = int(round((avail_bytes * 0.20) / (1024 * 1024)))
+    return max(256, min(2048, mb))
+
+
+_LOADED_BASE: dict[str, Any] = {"key": None, "bundle": None}
+_BASE_LOCK = threading.Lock()
+
+
+def detach_all_lora(model: "nn.Module") -> None:
+    """Remove any attached LoRA parameters so the frozen quantized base model can be reused cleanly."""
+    for m in model.modules():
+        if TORCH_OK and isinstance(m, QuantizedBaseLinear):
+            m.lora_a = None
+            m.lora_b = None
+            m.lora_scale = 0.0
+            m.lora_dropout = nn.Identity()
+
+
+def release_base_model() -> dict[str, Any]:
+    """Free the cached quantized base model & LRU weight cache immediately."""
+    with _BASE_LOCK:
+        _LOADED_BASE["key"] = None
+        _LOADED_BASE["bundle"] = None
+    gc.collect()
+    return {"freed": True, "rss_mb": _safe_float(_rss_mb())}
+
+
+def acquire_base_model(
+    ws: str,
+    which: str = "edited",
+    cache_budget_mb: int = 0,
+    device: str = "auto",
+    log=print,
+):
+    """Return warm cached quantized base model for (ws, which, stamp), or load & cache it."""
+    eff_mb = auto_cache_budget_mb() if int(cache_budget_mb or 0) <= 0 else int(cache_budget_mb)
+    d = core.workspace_dir(ws)
+    stamp = tuple(str(x) for x in tc._ws_stamp(d)) if which == "edited" else str(core.load_info(d).get("file_mtime_ns"))
+    key = (ws, which, stamp, device)
+    with _BASE_LOCK:
+        if _LOADED_BASE["key"] == key and _LOADED_BASE["bundle"] is not None:
+            bundle = _LOADED_BASE["bundle"]
+            model, _spec, _tok, _meta, _map, cache = bundle
+            detach_all_lora(model)
+            cache.budget = max(32 * 1024 * 1024, eff_mb * 1024 * 1024)
+            log(f"Reusing warm quantized base model in memory (cache limit {eff_mb} MB).")
+            return bundle
+        _LOADED_BASE["key"] = None
+        _LOADED_BASE["bundle"] = None
+    gc.collect()
+    bundle = load_quantized_base_model(ws, which=which, cache_budget_mb=eff_mb, device=device, log=log)
+    with _BASE_LOCK:
+        _LOADED_BASE["key"] = key
+        _LOADED_BASE["bundle"] = bundle
+    return bundle
+
+
 # ------------------------------------------------------------------ dynamic model loader
 
 def _load_modeling_module(gguf_path: Path) -> tuple[Any, cpt.PyTorchModelSpec]:
@@ -451,9 +580,17 @@ def load_quantized_base_model(
             parent = getattr(parent, p)
         setattr(parent, parts[-1], nn.Parameter(tensor, requires_grad=False))
 
-    # Embeddings & final norm
+    # Embeddings & final norm (compact bfloat16 when FP32 embedding exceeds 128 MB)
+    emb_fp32_bytes = int(emb_shape[0]) * int(emb_shape[1]) * 4
     emb_t = _decode_small_tensor(ot["token_embd.weight"], "token_embd.weight", spec, extra_edits, False, target_device)
-    assign_param("model.embed_tokens.weight", emb_t)
+    use_compact_emb = emb_fp32_bytes > _LARGE_EMB_FP32_BYTES
+    if use_compact_emb:
+        emb_bf16 = emb_t.to(dtype=torch.bfloat16).contiguous()
+        del emb_t
+        model.model.embed_tokens = _CompactEmbedding(emb_bf16)
+    else:
+        assign_param("model.embed_tokens.weight", emb_t)
+
     for norm_key in ("output_norm.weight", "token_embd_norm.weight"):
         if norm_key in ot:
             assign_param("model.norm.weight", _decode_small_tensor(ot[norm_key], norm_key, spec, extra_edits, True, target_device))
@@ -462,15 +599,19 @@ def load_quantized_base_model(
         assign_param("model.norm.bias", _decode_small_tensor(ot["output_norm.bias"], "output_norm.bias", spec, extra_edits, False, target_device))
 
     if config.tie_word_embeddings:
-        assign_param("lm_head.weight", emb_t)
+        if use_compact_emb:
+            bias_t = _decode_small_tensor(ot["output.bias"], "output.bias", spec, extra_edits, False, target_device) if "output.bias" in ot else None
+            model.lm_head = _CompactLMHead(emb_bf16, bias=bias_t)
+        else:
+            assign_param("lm_head.weight", emb_t)
+            if "output.bias" in ot:
+                assign_param("lm_head.bias", _decode_small_tensor(ot["output.bias"], "output.bias", spec, extra_edits, False, target_device))
     elif "output.weight" in ot:
         out_rt = ot["output.weight"]
         out_shape = _tensor_unpadded_shape(out_rt)
         bias_t = _decode_small_tensor(ot["output.bias"], "output.bias", spec, extra_edits, False, target_device) if "output.bias" in ot else None
         q_head = QuantizedBaseLinear(out_shape[1], out_shape[0], "output.weight", cache, bias=bias_t)
         model.lm_head = q_head
-    if "output.bias" in ot and config.tie_word_embeddings:
-        assign_param("lm_head.bias", _decode_small_tensor(ot["output.bias"], "output.bias", spec, extra_edits, False, target_device))
 
     # Layer norms, biases, sinks & wrap every 2D projection as QuantizedBaseLinear
     norm_stem_map = {
@@ -551,6 +692,69 @@ def load_quantized_base_model(
 
 # ------------------------------------------------------------------ tokenization & loss helper
 
+_TURN_END_CACHE: dict[tuple[str, int | None], list[int]] = {}
+
+
+def _detect_turn_end_ids(tok: Any, meta: dict[str, Any]) -> list[int]:
+    """Detect the exact assistant turn-end token sequence from meta['tokenizer.chat_template'].
+
+    Works universally across Gemma 2/3 (<end_of_turn>), Qwen/SmolLM2 (<|im_end|>),
+    Llama 3 (<|eot_id|>), Phi-3 (<|end|>), Mistral (</s>), etc., falling back to [eos_id].
+    """
+    tpl = str(meta.get("tokenizer.chat_template") or "")
+    eos_raw = getattr(tok, "eos_id", None)
+    if eos_raw is None:
+        eos_raw = meta.get("tokenizer.ggml.eos_token_id")
+    eos_id = int(eos_raw) if eos_raw is not None else None
+    key = (tpl, eos_id)
+    if key in _TURN_END_CACHE:
+        return list(_TURN_END_CACHE[key])
+
+    result: list[int] = []
+    if tpl:
+        try:
+            from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+            def raise_exception(msg):
+                raise ValueError(msg)
+
+            env = ImmutableSandboxedEnvironment(
+                trim_blocks=True, lstrip_blocks=True, extensions=[tc._generation_tag()]
+            )
+            env.globals["raise_exception"] = raise_exception
+            toks = meta.get("tokenizer.ggml.tokens") or []
+            tok_str = lambda k: toks[meta[k]] if isinstance(meta.get(k), int) and meta[k] < len(toks) else ""
+            marker = "__LLMD_TURN_END_MARKER__"
+            rendered = env.from_string(tpl).render(
+                messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": marker}],
+                add_generation_prompt=False,
+                enable_thinking=False,
+                bos_token=tok_str("tokenizer.ggml.bos_token_id"),
+                eos_token=tok_str("tokenizer.ggml.eos_token_id"),
+            )
+            if marker in rendered:
+                suffix = rendered.split(marker, 1)[1]
+                if suffix:
+                    s_ids = list(tok.encode(suffix))
+                    bos_id = meta.get("tokenizer.ggml.bos_token_id")
+                    if bos_id is not None and s_ids and s_ids[0] == int(bos_id):
+                        s_ids = s_ids[1:]
+                    trimmed = []
+                    for tid in s_ids:
+                        trimmed.append(int(tid))
+                        if hasattr(tok, "is_stop") and tok.is_stop(int(tid)):
+                            break
+                    if trimmed:
+                        result = trimmed
+        except Exception:
+            result = []
+
+    if not result and eos_id is not None:
+        result = [eos_id]
+    _TURN_END_CACHE[key] = list(result)
+    return result
+
+
 def encode_example(tok: Any, meta: dict[str, Any], ex: Any, max_seq_len: int) -> tuple[list[int], list[int]]:
     """Tokenize a CanonicalExample into (input_ids, labels) with assistant/target-only loss masking (-100)."""
     max_seq_len = max(8, int(max_seq_len))
@@ -580,11 +784,11 @@ def encode_example(tok: Any, meta: dict[str, Any], ex: Any, max_seq_len: int) ->
     bos_id = meta.get("tokenizer.ggml.bos_token_id")
     if bos_id is not None and ans_ids and ans_ids[0] == int(bos_id):
         ans_ids = ans_ids[1:]
-    eos_id = getattr(tok, "eos_id", None)
-    if eos_id is None:
-        eos_id = meta.get("tokenizer.ggml.eos_token_id")
-    if eos_id is not None and (not ans_ids or ans_ids[-1] != int(eos_id)):
-        ans_ids = list(ans_ids) + [int(eos_id)]
+    stop_ids = _detect_turn_end_ids(tok, meta)
+    if stop_ids:
+        k = len(stop_ids)
+        if len(ans_ids) < k or ans_ids[-k:] != stop_ids:
+            ans_ids = list(ans_ids) + stop_ids
     if not ans_ids:
         return [], []
     # Preserve at least some target tokens even if the prompt is long
@@ -607,6 +811,51 @@ def _causal_lm_loss(logits: "torch.Tensor", labels: "torch.Tensor") -> "torch.Te
     return F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1), ignore_index=-100)
 
 
+def masked_lm_head_loss(
+    model: "nn.Module",
+    hidden: "torch.Tensor",
+    labels: "torch.Tensor",
+    spec: cpt.PyTorchModelSpec,
+    return_top1_miss: bool = False,
+) -> tuple["torch.Tensor", float | None, "torch.Tensor"]:
+    """Run lm_head ONLY on supervised positions (shift_labels != -100) in RAM-bounded chunks."""
+    shift_h = hidden[:, :-1, :].reshape(-1, hidden.size(-1))
+    shift_y = labels[:, 1:].reshape(-1)
+    valid = shift_y != -100
+    if not bool(valid.any()):
+        return hidden.sum() * 0.0, None, shift_y.new_empty((0,))
+    sel_h = shift_h[valid]
+    sel_y = shift_y[valid]
+    chunk_rows = max(1, min(int(sel_h.size(0)), int((8 * 1024 * 1024) // max(1, int(spec.vocab_size)))))
+
+    def _project(h_chunk: "torch.Tensor") -> "torch.Tensor":
+        lg = model.lm_head(h_chunk)
+        if spec.logit_scale != 1.0:
+            lg = lg * float(spec.logit_scale)
+        if spec.final_logit_softcapping > 0:
+            cap = float(spec.final_logit_softcapping)
+            lg = torch.tanh(lg / cap) * cap
+        return lg
+
+    if sel_h.size(0) <= chunk_rows:
+        logits = _project(sel_h)
+        loss = F.cross_entropy(logits.float(), sel_y)
+        miss = float((logits.detach().argmax(dim=-1) != sel_y).float().mean().item()) if return_top1_miss else None
+        return loss, miss, sel_y
+
+    total_loss = sel_h.new_zeros(())
+    total_n = int(sel_h.size(0))
+    wrong = 0
+    for i0 in range(0, total_n, chunk_rows):
+        ch_y = sel_y[i0: i0 + chunk_rows]
+        logits = _project(sel_h[i0: i0 + chunk_rows])
+        total_loss = total_loss + F.cross_entropy(logits.float(), ch_y, reduction="sum")
+        if return_top1_miss:
+            with torch.no_grad():
+                wrong += int((logits.argmax(dim=-1) != ch_y).sum().item())
+    return total_loss / float(total_n), (wrong / float(total_n) if return_top1_miss else None), sel_y
+
+
 # ------------------------------------------------------------------ training config & loop
 
 @dataclass
@@ -627,7 +876,7 @@ class LoraTrainConfig:
     max_grad_norm: float = 1.0
     seed: int = 42
     which: str = "edited"
-    cache_budget_mb: int = 512
+    cache_budget_mb: int = 0  # 0 = auto (~20% of available RAM, clamped [256, 2048] MB)
     export_dtype: str = "F16"
     eval_every_steps: int = 10
 
@@ -667,7 +916,7 @@ class LoraTrainConfig:
             max_grad_norm=max(0.1, float(d.get("max_grad_norm", 1.0))),
             seed=int(d.get("seed", 42)),
             which="original" if d.get("which") == "original" else "edited",
-            cache_budget_mb=max(64, min(8192, int(d.get("cache_budget_mb", 512)))),
+            cache_budget_mb=0 if int(d.get("cache_budget_mb") or 0) <= 0 else max(64, min(8192, int(d.get("cache_budget_mb")))),
             export_dtype=str(d.get("export_dtype", "F16")).upper(),
             eval_every_steps=max(1, int(d.get("eval_every_steps", 10))),
         )
@@ -688,7 +937,7 @@ def _normalize_target_modules(requested: list[str], spec: cpt.PyTorchModelSpec) 
 
 
 def _eval_split(model: "nn.Module", encoded_val: list[tuple[str, list[int], list[int]]], device: "torch.device",
-                cancel=None) -> tuple[float | None, dict[str, float]]:
+                spec: cpt.PyTorchModelSpec, cancel=None) -> tuple[float | None, dict[str, float]]:
     if not encoded_val:
         return None, {}
     was_training = model.training
@@ -703,10 +952,9 @@ def _eval_split(model: "nn.Module", encoded_val: list[tuple[str, list[int], list
                 break
             x = torch.tensor([ids], dtype=torch.long, device=device)
             y = torch.tensor([lbls], dtype=torch.long, device=device)
-            logits = model(input_ids=x)
-            if hasattr(logits, "logits"):
-                logits = logits.logits
-            loss = float(_causal_lm_loss(logits, y).item())
+            hidden = model.model(input_ids=x)
+            loss_t, _, _ = masked_lm_head_loss(model, hidden, y, spec)
+            loss = float(loss_t.item())
             if math.isfinite(loss):
                 total_loss += loss
                 total_n += 1
@@ -798,11 +1046,12 @@ def train_lora(
     np.random.seed(cfg.seed)
     t0 = time.time()
 
-    log(f"Loading quantized base model ({cfg.which} weights, LRU cache {cfg.cache_budget_mb} MB)…")
-    model, spec, tok, meta, layer_proj_to_gguf, cache = load_quantized_base_model(
-        ws, which=cfg.which, cache_budget_mb=cfg.cache_budget_mb, log=log
+    eff_cache_mb = auto_cache_budget_mb() if int(cfg.cache_budget_mb or 0) <= 0 else int(cfg.cache_budget_mb)
+    log(f"Loading quantized base model ({cfg.which} weights, LRU cache {eff_cache_mb} MB)…")
+    model, spec, tok, meta, layer_proj_to_gguf, cache = acquire_base_model(
+        ws, which=cfg.which, cache_budget_mb=eff_cache_mb, log=log
     )
-    device = next(model.parameters()).device
+    device = next((p.device for p in model.parameters()), torch.device("cpu"))
 
     wanted_mods = _normalize_target_modules(cfg.target_modules, spec)
     layer_set = set(cfg.target_layers) if cfg.target_layers is not None else set(range(spec.num_hidden_layers))
@@ -860,7 +1109,7 @@ def train_lora(
         return cfg.learning_rate * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     # Baseline val loss before step 1
-    init_val_loss, init_val_cats = _eval_split(model, val_enc, device, cancel=cancel)
+    init_val_loss, init_val_cats = _eval_split(model, val_enc, device, spec, cancel=cancel)
     best_val_loss = init_val_loss
     best_state = _snapshot_lora_state(attached)
     history: list[dict[str, Any]] = []
@@ -910,10 +1159,8 @@ def train_lora(
                 x = torch.tensor(inp_rows, dtype=torch.long, device=device)
                 y = torch.tensor(lbl_rows, dtype=torch.long, device=device)
                 attn_m = torch.tensor(mask_rows, dtype=torch.long, device=device) if len(batch) > 1 else None
-                logits = model(input_ids=x, attention_mask=attn_m)
-                if hasattr(logits, "logits"):
-                    logits = logits.logits
-                loss = _causal_lm_loss(logits, y)
+                hidden = model.model(input_ids=x, attention_mask=attn_m)
+                loss, _, _ = masked_lm_head_loss(model, hidden, y, spec)
                 loss_val = float(loss.item())
                 if math.isfinite(loss_val):
                     (loss / float(cfg.grad_accum_steps)).backward()
@@ -941,7 +1188,7 @@ def train_lora(
                     val_cats: dict[str, float] = {}
                     should_eval = (opt_step % cfg.eval_every_steps == 0) or (opt_step == total_opt_steps)
                     if val_enc and should_eval:
-                        val_loss, val_cats = _eval_split(model, val_enc, device, cancel=cancel)
+                        val_loss, val_cats = _eval_split(model, val_enc, device, spec, cancel=cancel)
                         if val_loss is not None and (best_val_loss is None or val_loss <= best_val_loss):
                             best_val_loss = val_loss
                             best_state = _snapshot_lora_state(attached)
@@ -983,7 +1230,8 @@ def train_lora(
         log(f"Saved adapter '{cfg.name}' ({saved_meta['disk_bytes'] / 1024:.1f} KB) in {saved_meta['elapsed_s']}s.")
         return saved_meta
     finally:
-        del cache, model, opt
+        detach_all_lora(model)
+        del opt
         gc.collect()
 
 

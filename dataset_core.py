@@ -996,11 +996,23 @@ def row_to_canonical(row: dict[str, Any], row_idx: int, source_id: str, category
                 if raw_a.strip().upper() not in [l.upper() for l in labels]:
                     a_display = labels[int(raw_a.strip())]
 
+        # Preserve worked explanation / CoT column for LoRA training while grading uses the short final answer
+        work_col = next(
+            (c for c in ("solution", "working", "rationale", "explanation", "chain_of_thought", "cot")
+             if c in row and c != a_col and _extract_text_from_value(row.get(c))),
+            None,
+        )
+        assistant_target = a_display
+        if work_col is not None:
+            worked = _extract_text_from_value(row[work_col])
+            if len(worked) > len(a_display):
+                assistant_target = worked if a_display.lower() in worked.lower() else f"{worked}\n\nAnswer: {a_display}"
+
         msgs: list[dict[str, str]] = []
         if eff_map.system_prompt.strip():
             msgs.append({"role": "system", "content": eff_map.system_prompt.strip()})
         msgs.append({"role": "user", "content": q_display})
-        msgs.append({"role": "assistant", "content": a_display})
+        msgs.append({"role": "assistant", "content": assistant_target})
 
         grade_item: dict[str, Any] | None = None
         try:

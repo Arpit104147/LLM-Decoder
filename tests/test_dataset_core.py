@@ -92,6 +92,20 @@ class TestDatasetCore(unittest.TestCase):
         m = dsc.detect_column_mapping(["text"], [{"text": "Some paragraph."}])
         self.assertEqual((m.kind, m.text_col), ("text", "text"))
 
+    def test_qa_preserves_worked_solution_for_training(self):
+        row = {
+            "question": "What is 12 * 4 + 2?",
+            "rationale": "First multiply 12 * 4 = 48. Then add 2 to get 50.",
+            "answer": "50",
+        }
+        m = dsc.ColumnMapping(kind="qa", question_col="question", answer_col="answer")
+        ex = dsc.row_to_canonical(row, 0, "cot", "Math", m)
+        self.assertIsNotNone(ex)
+        self.assertIn("12 * 4 = 48", ex.messages[-1]["content"])
+        self.assertIn("50", ex.messages[-1]["content"])
+        self.assertIsNotNone(ex.grade_item)
+        self.assertEqual(ex.grade_item["value"], 50.0)
+
     def test_multimodal_chat_extracts_text_only(self):
         row = {
             "messages": [

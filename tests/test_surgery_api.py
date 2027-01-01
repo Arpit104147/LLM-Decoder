@@ -102,9 +102,14 @@ class TestSurgeryAPI(unittest.TestCase):
                 ex = client.post(f"/api/ws/{ws}/surgery/lora/api_lora/export-adapter", json={"dtype": "F16"})
                 self.assertEqual(ex.status_code, 200)
                 exj = ex.get_json()
-                dl = client.get(exj["download_url"])
-                self.assertEqual(dl.status_code, 200)
-                self.assertGreater(len(dl.data), 100)
+                with client.get(exj["download_url"]) as dl:
+                    self.assertEqual(dl.status_code, 200)
+                    self.assertGreater(len(dl.data), 100)
+
+                # Free memory endpoint
+                fm = client.post(f"/api/ws/{ws}/surgery/free-memory", json={})
+                self.assertEqual(fm.status_code, 200)
+                self.assertTrue(fm.get_json()["freed"])
 
                 # Path traversal protection on exports download (Flask rejects %2F as 404; handler rejects '..' as 400)
                 bad = client.get(f"/api/ws/{ws}/exports/..%2Fmetadata.json")
