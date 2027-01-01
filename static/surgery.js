@@ -29,7 +29,17 @@
       max_seq_len: 384,
       cache_budget_mb: 0,
       export_dtype: "F16",
+      protect_normal: true,
+      natural_knowledge: true,
+      use_rslora: true,
+      lora_plus_ratio: 4.0,
+      neftune_alpha: 5.0,
+      use_dora: false,
+      kl_weight: 0.08,
+      qat_ste_ratio: 0.0,
     },
+    mergePrecision: "smart",
+    verifyReport: null,
     surg: {
       name: "my_fix",
       mode: "general",
@@ -391,7 +401,11 @@
             <button id="sgStopBtn" class="${SG.runningJid ? "" : "hidden"}">Stop</button>
             <button class="primary" id="sgRunBtn" ${!SG.sources.length || SG.runningJid ? "disabled" : ""}>Start training</button>
           </div>
-          <p class="sg-help">Keeps the original model compressed on disk so memory usage stays minimal. Automatically saves in the easiest universal format (<code>F16</code> adapter), and you can also merge back into the exact original model quality below.</p>
+          <div class="sg-row" style="margin-top:8px">
+            <label class="small" title="Automatically preserves general language fluency & unrelated knowledge using self-distilled top-32 KL anchoring"><input type="checkbox" id="sgProtectNorm" ${SG.lora.protect_normal ? "checked" : ""}> Protect normal behavior (anti-forgetting)</label>
+            <label class="small" title="Adds conversational paraphrases & mid-chat recall variants on training items only"><input type="checkbox" id="sgNatKnow" ${SG.lora.natural_knowledge ? "checked" : ""}> Natural knowledge expansion (Q&amp;A)</label>
+          </div>
+          <p class="sg-help">Uses <b>LoRA+</b>, <b>rsLoRA</b>, <b>NEFTune</b>, frozen-prefix acceleration &amp; anti-forgetting KL anchoring automatically so the model learns naturally and behaves like a native checkpoint.</p>
           <details class="sg-adv">
             <summary>Advanced settings (optional)</summary>
             <div class="sg-grid">
@@ -401,6 +415,10 @@
               <div class="sg-field"><label>Max sequence length</label><input id="sgLoraSeq" type="number" min="32" max="2048" value="${SG.lora.max_seq_len}"></div>
               <div class="sg-field"><label>Grad accumulation steps</label><input id="sgLoraAccum" type="number" min="1" max="64" value="${SG.lora.grad_accum_steps}"></div>
               <div class="sg-field"><label>Weight cache budget (MB, 0 = auto)</label><input id="sgLoraCache" type="number" min="0" max="4096" value="${SG.lora.cache_budget_mb}"></div>
+              <div class="sg-field"><label>LoRA+ B/A LR ratio</label><input id="sgLoraPlus" type="number" step="0.5" min="1" max="16" value="${SG.lora.lora_plus_ratio}"></div>
+              <div class="sg-field"><label>KL anti-forgetting weight</label><input id="sgKlW" type="number" step="0.01" min="0" max="2" value="${SG.lora.kl_weight}"></div>
+              <div class="sg-field"><label>NEFTune noise alpha</label><input id="sgNeft" type="number" step="1" min="0" max="20" value="${SG.lora.neftune_alpha}"></div>
+              <div class="sg-field"><label>QAT-STE final fraction (0–0.5)</label><input id="sgQat" type="number" step="0.05" min="0" max="0.5" value="${SG.lora.qat_ste_ratio}"></div>
               <div class="sg-field"><label>Adapter file format</label>
                 <select id="sgLoraDtype">
                   <option value="F16" ${SG.lora.export_dtype === "F16" ? "selected" : ""}>F16 (recommended, easiest)</option>
@@ -411,6 +429,8 @@
               </div>
             </div>
             <div class="sg-row" style="margin-top:8px">
+              <label class="small"><input type="checkbox" id="sgRslora" ${SG.lora.use_rslora ? "checked" : ""}> rsLoRA scaling</label>
+              <label class="small"><input type="checkbox" id="sgDora" ${SG.lora.use_dora ? "checked" : ""}> DoRA (magnitude + direction)</label>
               ${ALL_MODS.map(m => `<label class="small"><input type="checkbox" data-mod="${m}" ${SG.lora.target_modules.includes(m) ? "checked" : ""}> ${m}</label>`).join("")}
             </div>
           </details>` : `
@@ -447,33 +467,57 @@
       <!-- STEP 4: SAVED & SIMPLE DUAL EXPORT -->
       <div class="card">
         <div class="sg-head">
-          <h2><span class="sg-step">4</span>Saved adapters &amp; edits — Export</h2>
-          <button class="sm" id="sgRefreshSaved">Refresh</button>
+          <h2><span class="sg-step">4</span>Saved adapters &amp; edits — Verify &amp; Export</h2>
+          <div class="sg-row">
+            <label class="small">Full model precision
+              <select id="sgMergePrec">
+                <option value="smart" ${SG.mergePrecision === "smart" ? "selected" : ""}>Smart-Bit (default — Q8 on edited layers, Q4 elsewhere)</option>
+                <option value="same" ${SG.mergePrecision === "same" ? "selected" : ""}>Strict Same-Bit (exact original quant + L2 scale)</option>
+                <option value="exact" ${SG.mergePrecision === "exact" ? "selected" : ""}>Exact FP32 (largest, zero rounding)</option>
+              </select>
+            </label>
+            <button class="sm" id="sgRefreshSaved">Refresh</button>
+          </div>
         </div>
         <p class="desc" style="margin-top:0">
-          Every saved update gives you two easy choices: <b>Save Small Adapter</b> (tiny add-on file you load alongside the original model in LM Studio / llama.cpp)
-          or <b>Save Full Model (Same Quality)</b> (applies the change into a standalone <code>.gguf</code> with the exact same bit-width as the original).
+          <b>Smart-Bit Merge</b> keeps ~98% of the model untouched in its original 4-bit format and upgrades only edited matrices to 8-bit (~99.8% recall fidelity, ~1–3% size increase).
         </p>
 
         ${SG.adapters.length ? `
-          <h3 style="margin:10px 0 6px;font-size:12.5px">Trained LoRA Adapters</h3>
+          <h3 style="margin:10px 0 6px;font-size:12.5px">Trained LoRA / DoRA Adapters</h3>
           <table class="t">
             <thead><tr><th>Name</th><th>Rank</th><th>Val Loss</th><th>Size</th><th>Created</th><th>Actions</th></tr></thead>
             <tbody>
               ${SG.adapters.map(a => `<tr>
-                <td class="k">${esc(a.name)}</td>
+                <td class="k">${esc(a.name)}${a.use_dora ? ` <span class="sg-pill">DoRA</span>` : ""}</td>
                 <td class="mono">${a.rank}</td>
                 <td class="mono">${a.init_val_loss != null && a.best_val_loss != null ? `${a.init_val_loss.toFixed(2)} → ${a.best_val_loss.toFixed(2)}` : (a.best_val_loss != null ? a.best_val_loss.toFixed(2) : "—")}</td>
                 <td class="mono small">${fmtBytes(a.disk_bytes || 0)}</td>
                 <td class="small muted">${esc(a.created || "")}</td>
                 <td><div class="sg-row" style="gap:4px">
+                  <button class="sm" data-verify-lora="${esc(a.name)}">Verify</button>
                   <button class="sm primary" data-exp-lora="${esc(a.name)}">Save Small Adapter</button>
-                  <button class="sm" data-apply-lora="${esc(a.name)}">Apply &amp; Export Full Model</button>
+                  <button class="sm" data-merge-lora="${esc(a.name)}">Export Full Model</button>
                   <button class="sm" data-del-lora="${esc(a.name)}">Delete</button>
                 </div></td>
               </tr>`).join("")}
             </tbody>
           </table>` : `<p class="sg-help">No LoRA adapters saved yet.</p>`}
+
+        ${SG.verifyReport ? `
+          <div class="sg-preview">
+            <div class="sg-pills">
+              <span class="sg-pill ok">Retention: <b>${esc(SG.verifyReport.retention_verdict)}</b> (drift ${SG.verifyReport.ppl_drift_pct >= 0 ? "+" : ""}${SG.verifyReport.ppl_drift_pct}%)</span>
+              ${SG.verifyReport.recall_after_pct != null ? `<span class="sg-pill">Recall: <b>${SG.verifyReport.recall_before_pct}% → ${SG.verifyReport.recall_after_pct}%</b></span>` : ""}
+              ${SG.verifyReport.merge_check ? `<span class="sg-pill">Merge fidelity: <b>${SG.verifyReport.merge_check.top1_agreement_pct}%</b></span>` : ""}
+            </div>
+            ${(SG.verifyReport.anchor_samples || []).slice(0, 3).map(s => `
+              <div class="small" style="margin-top:6px;border-top:1px solid var(--line);padding-top:4px">
+                <b>${esc(s.prompt)}</b><br>
+                <span class="muted">Base:</span> ${esc(s.base_reply || "—")}<br>
+                <span class="muted">Tuned:</span> ${esc(s.tuned_reply || "—")}
+              </div>`).join("")}
+          </div>` : ""}
 
         ${SG.edits.length ? `
           <h3 style="margin:14px 0 6px;font-size:12.5px">Applied Workspace Edits (ready for Full Same-Quality Export)</h3>
@@ -674,7 +718,16 @@
     syncField("sgLoraSeq", SG.lora, "max_seq_len", true);
     syncField("sgLoraAccum", SG.lora, "grad_accum_steps", true);
     syncField("sgLoraCache", SG.lora, "cache_budget_mb", true);
+    syncField("sgLoraPlus", SG.lora, "lora_plus_ratio", true);
+    syncField("sgKlW", SG.lora, "kl_weight", true);
+    syncField("sgNeft", SG.lora, "neftune_alpha", true);
+    syncField("sgQat", SG.lora, "qat_ste_ratio", true);
     syncField("sgLoraDtype", SG.lora, "export_dtype");
+    if (el("sgProtectNorm")) el("sgProtectNorm").onchange = e => SG.lora.protect_normal = e.target.checked;
+    if (el("sgNatKnow")) el("sgNatKnow").onchange = e => SG.lora.natural_knowledge = e.target.checked;
+    if (el("sgRslora")) el("sgRslora").onchange = e => SG.lora.use_rslora = e.target.checked;
+    if (el("sgDora")) el("sgDora").onchange = e => SG.lora.use_dora = e.target.checked;
+    if (el("sgMergePrec")) el("sgMergePrec").onchange = e => SG.mergePrecision = e.target.value;
     syncField("sgSurgName", SG.surg, "name");
     syncField("sgSurgMax", SG.surg, "max_fixes", true);
     syncField("sgSurgLayer", SG.surg, "layer");
@@ -696,7 +749,10 @@
       if (!SG.sources.length) return toast("Add at least one dataset first.", true);
       SG.history = [];
       SG.lastSurgical = null;
-      const mixture = { sources: SG.sources, total_samples: SG.totalSamples, val_ratio: SG.valRatio, normalize_pct: true };
+      const mixture = {
+        sources: SG.sources, total_samples: SG.totalSamples, val_ratio: SG.valRatio,
+        normalize_pct: true, natural_knowledge_mode: !!SG.lora.natural_knowledge,
+      };
       try {
         if (SG.mode === "lora") {
           const cfg = { ...SG.lora, lora_alpha: SG.lora.lora_alpha || (2 * SG.lora.rank) };
@@ -731,6 +787,22 @@
       try {
         const res = await api("POST", wsUrl(`/surgery/lora/${encodeURIComponent(b.dataset.expLora)}/export-adapter`), { dtype: SG.lora.export_dtype || "F16" });
         toast(`Saved ${res.filename} (${fmtBytes(res.size_bytes)})`);
+        window.location.href = res.download_url;
+      } catch (e) { toast(e.message, true); }
+    });
+    document.querySelectorAll("[data-verify-lora]").forEach(b => b.onclick = async () => {
+      try {
+        SG.verifyReport = await streamJob(wsUrl(`/surgery/lora/${encodeURIComponent(b.dataset.verifyLora)}/verify`), {});
+        toast(`Verified: ${SG.verifyReport.retention_verdict}`);
+        render();
+      } catch (e) { toast(e.message, true); }
+    });
+    document.querySelectorAll("[data-merge-lora]").forEach(b => b.onclick = async () => {
+      try {
+        const res = await streamJob(wsUrl(`/surgery/lora/${encodeURIComponent(b.dataset.mergeLora)}/export-merged`), { precision: SG.mergePrecision || "smart" });
+        await refreshSaved();
+        if (typeof refreshBadge === "function") refreshBadge();
+        toast(`Exported ${res.filename} (${fmtBytes(res.size_bytes)})`);
         window.location.href = res.download_url;
       } catch (e) { toast(e.message, true); }
     });

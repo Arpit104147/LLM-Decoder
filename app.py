@@ -37,6 +37,7 @@ import study_core as sc
 import dataset_core as dsc
 import recommend_core as rcc
 import lora_core as lrc
+import verify_core as vfc
 
 PORT = 8765
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -863,7 +864,11 @@ def measure(ws):
 @app.post("/api/ws/<ws>/export")
 def export(ws):
     ws_dir(ws)
-    return job_response(start_job(core.export_gguf, ws, exact=bool(body().get("exact"))))
+    b = body()
+    mode = str(b.get("mode") or "")
+    smart_q = (mode == "smart") or bool(b.get("smart_quant"))
+    exact_q = (mode == "exact") or bool(b.get("exact"))
+    return job_response(start_job(core.export_gguf, ws, exact=exact_q, smart_quant=smart_q))
 
 
 @app.post("/api/ws/<ws>/excel/export")
@@ -1384,6 +1389,53 @@ def surgery_free_memory(ws):
     ws_dir(ws)
     tc.unload()
     return jsonify(lrc.release_base_model())
+
+
+@app.post("/api/ws/<ws>/surgery/lora/<name>/export-merged")
+def surgery_lora_export_merged(ws, name):
+    """Apply saved adapter as factored patch and export standalone merged .gguf (smart_quant=True default!)."""
+    ws_dir(ws)
+    b = body()
+    precision = str(b.get("precision") or "smart").lower()
+    if precision not in ("smart", "same", "exact"):
+        return err("precision must be 'smart', 'same', or 'exact'.", 400)
+
+    def _merge_and_export(log):
+        d = ws_dir(ws)
+        res = lrc.apply_lora_to_workspace(ws, name, computed_name=f"lora_{name}")
+        suffix = "smart" if precision == "smart" else ("exact" if precision == "exact" else "same")
+        out_path = d / "exports" / f"{ws}_{name}_{suffix}.gguf"
+        core.export_gguf(
+            ws, out_path=out_path, log=log,
+            exact=(precision == "exact"),
+            smart_quant=(precision == "smart"),
+            record=False,
+        )
+        return {
+            "path": str(out_path),
+            "filename": out_path.name,
+            "size_bytes": int(out_path.stat().st_size),
+            "precision": precision,
+            "computed_name": res["computed_name"],
+            "download_url": f"/api/ws/{ws}/exports/{out_path.name}",
+        }
+
+    return job_response(start_job(_merge_and_export, title=f"merging & exporting '{name}' ({precision})", stoppable=False))
+
+
+@app.post("/api/ws/<ws>/surgery/lora/<name>/verify")
+def surgery_lora_verify(ws, name):
+    ws_dir(ws)
+    b = body()
+    eval_qa = b.get("eval_qa") if isinstance(b.get("eval_qa"), list) else None
+    merged_file = b.get("merged_file") or None
+    merged_path = (ws_dir(ws) / "exports" / Path(str(merged_file)).name) if merged_file else None
+    max_new = max(4, min(128, _num_arg(b, "max_new", 28, int)))
+
+    def _run_verify(log, cancel):
+        return vfc.verify_adapter(ws, name, eval_qa=eval_qa, merged_gguf=merged_path, max_new=max_new, log=log, cancel=cancel)
+
+    return job_response(start_job(_run_verify, title=f"verifying adapter '{name}'", stoppable=True))
 
 
 @app.post("/api/ws/<ws>/surgery/lora/<name>/export-adapter")

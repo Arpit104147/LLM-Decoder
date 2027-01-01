@@ -1939,6 +1939,35 @@ def _quantize_blocks(vals, qt):
     return None
 
 
+def _quantize_blocks_optimal(vals, qt):
+    """For Q4_0, pick the L2-optimal block scale across 5 multipliers (cuts re-quantization MSE)."""
+    base_enc = _quantize_blocks(vals, qt)
+    if base_enc is None or qt != QT.Q4_0 or len(vals) == 0:
+        return base_enc
+    v = np.ascontiguousarray(vals, dtype=np.float32).reshape(len(vals), 32)
+    best_enc = base_enc
+    best_err = np.mean((_decode(base_enc, qt).reshape(len(vals), 32) - v) ** 2, axis=-1)
+    amax = np.max(np.abs(v), axis=-1, keepdims=True)
+    for mult in (0.92, 0.96, 1.04, 1.08):
+        d = (amax / 7.5 * mult).astype(np.float16).astype(np.float32)
+        inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
+        q = np.clip(np.rint(v * inv), -8, 7).astype(np.int8)
+        deq = q.astype(np.float32) * d
+        err = np.mean((deq - v) ** 2, axis=-1)
+        better = err < best_err
+        if np.any(better):
+            idx = np.flatnonzero(better)
+            qb = (q[idx].astype(np.int16) + 8).astype(np.uint8)
+            packed = np.empty((len(idx), 18), dtype=np.uint8)
+            packed[:, :2] = d[idx, 0].astype(np.float16).view(np.uint8).reshape(-1, 2)
+            packed[:, 2:] = (qb[:, :16] & 0x0F) | ((qb[:, 16:] & 0x0F) << 4)
+            if best_enc is base_enc:
+                best_enc = base_enc.copy()
+            best_enc[idx] = packed
+            best_err[idx] = err[idx]
+    return best_enc
+
+
 _ENCODER_OK = {}
 
 
@@ -2092,7 +2121,7 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None, lora_patches
                 cur = with_edits(b, r0).astype(np.float32, copy=False)
                 blk = (~((cur == b) | (np.isnan(cur) & np.isnan(b)))).reshape(r1 - r0, nb, bs).any(-1)
                 if blk.any():
-                    enc = _quantize_blocks(cur.reshape(r1 - r0, nb, bs)[blk], tt)
+                    enc = _quantize_blocks_optimal(cur.reshape(r1 - r0, nb, bs)[blk], tt)
                     chunk_raw = np.array(raw[r0:r1], copy=True).reshape(r1 - r0, nb, ts)
                     chunk_raw[blk] = enc
                     flat[r0:r1] = chunk_raw.reshape(r1 - r0, nb * ts)
@@ -2188,9 +2217,10 @@ def check_layer_count(meta, man, orig_meta, orig_names):
                          f"{want}, or add / remove layers in Grow model (which keeps the two in step).")
 
 
-def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_computed=()):
-    """exact=True: store edited quantized / F16 tensors as F32 so typed values are kept exactly
-    (instead of snapping them to the quantized format's grid). Untouched tensors are always copied as-is."""
+def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_computed=(), smart_quant=False):
+    """exact=True: store edited quantized / F16 tensors as F32 so typed values are kept exactly.
+    smart_quant=True: keep untouched low-bit tensors byte-for-byte, promote ONLY modified <8-bit tensors to Q8_0.
+    Untouched tensors are always copied as-is."""
     d = workspace_dir(ws)
     info, reader, ot = open_source(d)
     out = Path(out_path) if out_path else d / "exports" / f"{ws}_edited.gguf"
@@ -2239,6 +2269,10 @@ def export_gguf(ws, out_path=None, log=print, exact=False, record=True, extra_co
     def target_of(e):
         if exact and quant_type(e["type"]) not in (QT.F32, QT.F64, *INT_TYPES):
             return "F32"                  # F16 keeps only ~3-4 digits; F32 keeps every digit shown in the grid
+        if smart_quant:
+            qt_orig = quant_type(e["type"])
+            if qt_orig not in (QT.F32, QT.F16, QT.BF16, QT.F64, QT.Q8_0, *INT_TYPES):
+                return "Q8_0" if int(e["numpy_shape"][-1]) % 32 == 0 else "F16"
         return e["type"]
 
     # disk space: the new file, plus temporary files for the edited tensors (deleted afterwards)

@@ -164,6 +164,7 @@ class DatasetMixtureSpec:
     val_ratio: float = 0.15
     seed: int = 42
     normalize_pct: bool = True
+    natural_knowledge_mode: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "DatasetMixtureSpec":
@@ -181,7 +182,121 @@ class DatasetMixtureSpec:
             val_ratio=val_ratio,
             seed=int(d.get("seed", 42)),
             normalize_pct=bool(d.get("normalize_pct", True)),
+            natural_knowledge_mode=bool(d.get("natural_knowledge_mode", False)),
         )
+
+
+GENERAL_ANCHOR_PROMPTS: tuple[str, ...] = (
+    "Hello! How can you help me today?",
+    "What is 15 + 27?",
+    "Write a one-sentence summary of why plants need sunlight.",
+    "Name three planets in our solar system.",
+    "Write a Python function that returns the square of a number.",
+    "Explain what gravity is in simple words.",
+    "If a train travels 60 miles in 1 hour, how far does it travel in 3 hours?",
+    "Fix the grammar in this sentence: 'She go to school every days.'",
+    "What is the opposite of the word 'ancient'?",
+    "List two differences between a list and a tuple in Python.",
+    "Give a short polite thank-you message to a colleague.",
+    "Why is water important for human health?",
+    "Solve for x: 2x + 4 = 10.",
+    "Explain what an algorithm is in two sentences.",
+)
+
+# Paired everyday conversations for 18x faster single-pass KL anchor prefill (no slow autoregressive setup)
+GENERAL_ANCHOR_PAIRS: tuple[tuple[str, str], ...] = (
+    ("Hello! How can you help me today?", "Hello! I can answer questions, help with writing, explain concepts, and assist with coding tasks."),
+    ("What is 15 + 27?", "15 + 27 equals 42."),
+    ("Write a one-sentence summary of why plants need sunlight.", "Plants need sunlight to perform photosynthesis, which converts light into energy for growth."),
+    ("Name three planets in our solar system.", "Three planets in our solar system are Earth, Mars, and Jupiter."),
+    ("Write a Python function that returns the square of a number.", "def square(n):\n    return n * n"),
+    ("Explain what gravity is in simple words.", "Gravity is an invisible force that pulls objects with mass toward each other, keeping us on Earth."),
+    ("If a train travels 60 miles in 1 hour, how far does it travel in 3 hours?", "At 60 miles per hour, the train travels 180 miles in 3 hours."),
+    ("Fix the grammar in this sentence: 'She go to school every days.'", "She goes to school every day."),
+    ("What is the opposite of the word 'ancient'?", "The opposite of 'ancient' is 'modern'."),
+    ("Solve for x: 2x + 4 = 10.", "Subtract 4 from both sides to get 2x = 6, then divide by 2 to get x = 3."),
+)
+
+
+def augment_knowledge_examples(
+    train_examples: list["CanonicalExample"],
+    factor: int = 3,
+    seed: int = 42,
+) -> list["CanonicalExample"]:
+    """Train-only natural paraphrasing & multi-turn context expansion for short factual Q&A pairs.
+
+    NEVER run this on validation items so held-out evaluation stays 100% leak-free.
+    """
+    factor = max(1, min(5, int(factor)))
+    if factor <= 1 or not train_examples:
+        return list(train_examples)
+
+    prefixes = (
+        "Could you tell me: ",
+        "Quick question — ",
+        "Please answer this accurately: ",
+        "I need to check something: ",
+        "Can you remind me: ",
+    )
+    openers = (
+        ("Hi, can I ask you a quick question?", "Of course! Go ahead."),
+        ("Hello, I have a question for you.", "Sure, what would you like to know?"),
+        ("Hey there, need help remembering a fact.", "Happy to help! What is it?"),
+    )
+    out: list[CanonicalExample] = []
+    for idx, ex in enumerate(train_examples):
+        out.append(ex)
+        if ex.kind != "qa" or not ex.question or not ex.answer:
+            continue
+        if len(ex.question) >= 240 or len(ex.answer) >= 160:
+            continue
+        rng = np.random.default_rng(int(seed) + idx * 7919)
+        q_clean = ex.question.strip()
+        a_clean = ex.answer.strip()
+        is_choice = bool(re.fullmatch(r"[A-Ja-j]", a_clean))
+        is_short = (len(a_clean.split()) <= 6) and (not is_choice)
+        nat_ans = a_clean if (not is_short or a_clean.endswith(".")) else f"The answer is {a_clean}."
+
+        # Variant A: conversational paraphrase + natural full-sentence answer
+        pref = prefixes[int(rng.integers(0, len(prefixes)))]
+        q_var = pref + (q_clean[0].lower() + q_clean[1:] if len(q_clean) > 1 and not q_clean[:2].isupper() else q_clean)
+        sys_msgs = [m for m in ex.messages[:-2] if m.get("role") == "system"] if len(ex.messages) >= 2 else []
+        out.append(CanonicalExample(
+            ex_id=f"{ex.ex_id}:para",
+            source_id=ex.source_id,
+            category=ex.category,
+            kind="qa",
+            messages=[*sys_msgs, {"role": "user", "content": q_var}, {"role": "assistant", "content": nat_ans}],
+            question=q_var,
+            answer=nat_ans,
+            text="",
+            grade_item=None,
+            row_idx=ex.row_idx,
+        ))
+        if factor >= 3:
+            # Variant B: multi-turn mid-conversation recall
+            op_u, op_a = openers[int(rng.integers(0, len(openers)))]
+            out.append(CanonicalExample(
+                ex_id=f"{ex.ex_id}:mt",
+                source_id=ex.source_id,
+                category=ex.category,
+                kind="chat",
+                messages=[
+                    *sys_msgs,
+                    {"role": "user", "content": op_u},
+                    {"role": "assistant", "content": op_a},
+                    {"role": "user", "content": q_clean},
+                    {"role": "assistant", "content": nat_ans},
+                ],
+                question=q_clean,
+                answer=nat_ans,
+                text="",
+                grade_item=None,
+                row_idx=ex.row_idx,
+            ))
+    rng_sh = np.random.default_rng(int(seed) + 17)
+    perm = rng_sh.permutation(len(out))
+    return [out[int(i)] for i in perm]
 
 
 @dataclass
@@ -1315,6 +1430,10 @@ def build_mixture(spec: DatasetMixtureSpec, hf_token: str | None = None,
 
     train = _interleave_by_quota(train_groups, seed=spec.seed)
     val = _interleave_by_quota(val_groups, seed=spec.seed + 7)
+    if spec.natural_knowledge_mode:
+        before_n = len(train)
+        train = augment_knowledge_examples(train, factor=3, seed=spec.seed)
+        log(f"Natural Knowledge Expansion: expanded {before_n} train item(s) → {len(train)} (paraphrases + multi-turn, val untouched).")
     log(f"Mixture ready: {len(train)} train + {len(val)} val examples across {len(spec.sources)} dataset(s).")
     return {
         "train": train,

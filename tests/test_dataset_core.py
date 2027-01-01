@@ -200,6 +200,29 @@ class TestDatasetCore(unittest.TestCase):
                 self.assertEqual(info["total_rows"], 6)
                 self.assertEqual(info["detected_mapping"]["kind"], "qa")
 
+    def test_augment_knowledge_train_only_no_val_leak(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            p = tmp_path / "facts.jsonl"
+            lines = [json.dumps({"question": f"What is secret code {i}?", "answer": f"Code-{i}"}) for i in range(20)]
+            p.write_text("\n".join(lines), encoding="utf-8")
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                spec = dsc.DatasetMixtureSpec(
+                    sources=[dsc.DatasetSourceSpec(
+                        source_id="f0", category="Facts", origin="local", local_path=str(p),
+                        take_mode="percent", take_value=100.0, mix_pct=100.0,
+                    )],
+                    total_samples=20, val_ratio=0.2, seed=42, natural_knowledge_mode=True,
+                )
+                mix = dsc.build_mixture(spec, log=lambda m: None)
+                self.assertEqual(mix["total_val"], 4)
+                # 16 train items expanded 3x (original + paraphrase + multi-turn)
+                self.assertEqual(len(mix["train"]), 48)
+                val_qs = {ex.question for ex in mix["val"]}
+                for tr_ex in mix["train"]:
+                    for vq in val_qs:
+                        self.assertNotIn(vq, tr_ex.question)
+
     def test_build_mixture_five_categories_exact_ratios(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

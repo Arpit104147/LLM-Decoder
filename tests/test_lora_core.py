@@ -51,7 +51,7 @@ class TestLoraCore(unittest.TestCase):
         dummy_spec = mock.Mock(has_scale_tensors=False, rope_gguf_interleaved=False)
         cache = lrc._WeightLRUCache({}, budget_bytes=64 * 1024 * 1024, spec=dummy_spec, extra_edits={"w": w_np})
         qmod = lrc.QuantizedBaseLinear(in_f, out_f, "w", cache, bias=torch.tensor(b_np))
-        qmod.attach_lora(r, alpha=r * scale)
+        qmod.attach_lora(r, alpha=r * scale, use_rslora=False)
         with torch.no_grad():
             qmod.lora_a.copy_(torch.tensor(a_np))
             qmod.lora_b.copy_(torch.tensor(lb_np))
@@ -281,6 +281,147 @@ class TestLoraCore(unittest.TestCase):
                     self.assertIsNone(lrc._LOADED_BASE["bundle"])
                 finally:
                     lrc.release_base_model()
+
+    def test_q4_0_optimal_block_encoder_bit_exact_and_lower_mse(self):
+        from gguf import GGMLQuantizationType as QT
+        rng = np.random.default_rng(17)
+        vals = (rng.standard_normal((64, 32)) * 0.1).astype(np.float32)
+        base_enc = core._quantize_blocks(vals, QT.Q4_0)
+        opt_enc = core._quantize_blocks_optimal(vals, QT.Q4_0)
+        self.assertEqual(opt_enc.shape, base_enc.shape)
+        # Verify exact bit-layout matches gguf_core._decode
+        base_mse = float(np.mean((core._decode(base_enc, QT.Q4_0).reshape(64, 32) - vals) ** 2))
+        opt_mse = float(np.mean((core._decode(opt_enc, QT.Q4_0).reshape(64, 32) - vals) ** 2))
+        self.assertLessEqual(opt_mse, base_mse)
+        self.assertLess(opt_mse, base_mse * 0.999)
+
+    def test_smart_quant_export_promotes_only_modified_q4_tensors(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_q4.gguf", quant="Q4_0")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                adir = lrc.adapters_dir(ws) / "sq"
+                adir.mkdir(parents=True, exist_ok=True)
+                rng = np.random.default_rng(3)
+                a = (rng.standard_normal((4, 96)) * 0.05).astype(np.float32)
+                b = (rng.standard_normal((64, 4)) * 0.05).astype(np.float32)
+                np.savez(adir / "adapter_weights.npz", n=np.array(1), rank=np.array(4), scale=np.array(1.0, np.float32),
+                         tensor0=np.array("blk.0.attn_output.weight"), lora_a0=a, lora_b0=b)
+                (adir / "adapter_meta.json").write_text(json.dumps({"name": "sq", "arch": "llama", "rank": 4}), encoding="utf-8")
+                lrc.apply_lora_to_workspace(ws, "sq", computed_name="sq_patch")
+
+                p_smart = tmp_path / "smart.gguf"
+                core.export_gguf(ws, out_path=p_smart, log=lambda m: None, exact=False, record=False, smart_quant=True)
+                rs = GGUFReader(p_smart)
+                types = {t.name: t.tensor_type.name for t in rs.tensors}
+                self.assertEqual(types["blk.0.attn_output.weight"], "Q8_0")
+                self.assertEqual(types["blk.1.attn_output.weight"], "Q4_0")
+                self.assertEqual(types["blk.0.ffn_down.weight"], "Q4_0")
+
+    def test_frozen_prefix_forward_and_bucketed_batches(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_fp.gguf", quant="F32")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                model, spec, tok, meta, _, _ = lrc.load_quantized_base_model(ws, which="original", log=lambda m: None)
+                model.train()
+                mod_l2 = model.model.layers[2].mlp.down_proj
+                mod_l2.attach_lora(4, 8.0, use_rslora=True)
+                with torch.no_grad():
+                    mod_l2.lora_b.normal_(0, 0.1)
+                x = torch.tensor([[1, 4, 8, 12, 16]], dtype=torch.long)
+
+                h_full = model.model(input_ids=x)
+                h_full.sum().backward()
+                ga_full = mod_l2.lora_a.grad.clone()
+                gb_full = mod_l2.lora_b.grad.clone()
+                mod_l2.lora_a.grad = mod_l2.lora_b.grad = None
+
+                h_pref = lrc._forward_hidden(model, x, None, spec, first_trainable_layer=2, neftune_alpha=0.0)
+                h_pref.sum().backward()
+                self.assertLess(float((h_pref - h_full).abs().max().item()), 1e-6)
+                self.assertLess(float((mod_l2.lora_a.grad - ga_full).abs().max().item()), 1e-6)
+                self.assertLess(float((mod_l2.lora_b.grad - gb_full).abs().max().item()), 1e-6)
+
+        items = [("c", list(range(k)), list(range(k))) for k in (5, 30, 8, 28, 6, 25, 10, 12, 3, 29)]
+        batches = lrc._bucketed_micro_batches(items, micro_batch_size=3, rng=np.random.default_rng(0))
+        seen = sorted(len(it[1]) for b in batches for it in b)
+        self.assertEqual(seen, sorted(len(it[1]) for it in items))
+
+    def test_qat_ste_runs_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_ste.gguf", quant="Q4_0")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                mix = {
+                    "train": [dsc.CanonicalExample(ex_id=f"x:{i}", source_id="x", category="Q", kind="qa",
+                                                   messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "123"}])
+                              for i in range(6)],
+                    "val": [],
+                    "per_source": [],
+                }
+                cfg = lrc.LoraTrainConfig(
+                    name="ste_t", rank=4, lora_alpha=8.0, target_modules=["q_proj", "down_proj"],
+                    target_layers=[2], learning_rate=2e-3, epochs=2, micro_batch_size=2,
+                    grad_accum_steps=1, max_seq_len=48, protect_normal=False, qat_ste_ratio=0.5,
+                )
+                meta = lrc.train_lora(ws, mix, cfg, log=lambda m: None)
+                self.assertTrue(len(meta["history"]) >= 4)
+                self.assertTrue(all(h["train_loss"] is not None for h in meta["history"]))
+
+    def test_sparse_kl_loss_zero_at_init_and_positive_after_perturbation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_kl.gguf", quant="F32")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                model, spec, tok, meta, _, _ = lrc.load_quantized_base_model(ws, which="original", log=lambda m: None)
+                mod_q = model.model.layers[0].self_attn.q_proj
+                mod_q.attach_lora(4, 8.0, use_rslora=True)
+                ids = [1, 4, 8, 12, 16, 20]
+                lbls = [-100, -100, 8, 12, 16, 20]
+                with torch.no_grad():
+                    h0 = model.model(input_ids=torch.tensor([ids], dtype=torch.long))
+                    lg0 = model.lm_head(h0[:, 1:-1, :]).reshape(-1, spec.vocab_size)
+                    lp0 = F.log_softmax(lg0.float(), dim=-1)
+                    ref_lp, ref_idx = torch.topk(lp0, k=min(32, spec.vocab_size), dim=-1)
+                kl0 = float(lrc.sparse_kl_loss(model, h0, torch.tensor([lbls], dtype=torch.long), spec, ref_idx, ref_lp).item())
+                self.assertLess(kl0, 1e-5)
+
+                with torch.no_grad():
+                    mod_q.lora_b.normal_(0, 0.3)
+                    h1 = model.model(input_ids=torch.tensor([ids], dtype=torch.long))
+                kl1 = float(lrc.sparse_kl_loss(model, h1, torch.tensor([lbls], dtype=torch.long), spec, ref_idx, ref_lp).item())
+                self.assertGreater(kl1, 1e-3)
+
+    def test_rslora_lora_plus_and_dora_step0_identity(self):
+        rng = np.random.default_rng(99)
+        in_f, out_f, r = 32, 24, 4
+        w_np = (rng.standard_normal((out_f, in_f)) * 0.1).astype(np.float32)
+        x_np = (rng.standard_normal((2, 3, in_f)) * 0.2).astype(np.float32)
+        dummy_spec = mock.Mock(has_scale_tensors=False, rope_gguf_interleaved=False)
+        cache = lrc._WeightLRUCache({}, budget_bytes=64 * 1024 * 1024, spec=dummy_spec, extra_edits={"w": w_np})
+
+        # rsLoRA scaling = alpha / sqrt(r)
+        qm = lrc.QuantizedBaseLinear(in_f, out_f, "w", cache)
+        qm.attach_lora(r, alpha=8.0, use_rslora=True, use_dora=False)
+        self.assertAlmostEqual(qm.lora_scale, 8.0 / np.sqrt(r), places=6)
+
+        # DoRA step 0 (B=0, m=||W0||_row) MUST equal untouched base output identically
+        qd = lrc.QuantizedBaseLinear(in_f, out_f, "w", cache)
+        qd.attach_lora(r, alpha=8.0, use_rslora=True, use_dora=True)
+        x_t = torch.tensor(x_np, requires_grad=True)
+        y_base = F.linear(x_t, torch.tensor(w_np))
+        y_dora = qd(x_t)
+        self.assertLess(float((y_dora - y_base).abs().max().item()), 1e-5)
+        y_dora.pow(2).mean().backward()
+        self.assertIsNotNone(qd.lora_a.grad)
+        self.assertIsNotNone(qd.lora_b.grad)
+        self.assertIsNotNone(qd.dora_m.grad)
+        self.assertTrue(torch.isfinite(qd.dora_m.grad).all())
 
     def test_streaming_lora_merge_matches_dense_merge(self):
         with tempfile.TemporaryDirectory() as td:
