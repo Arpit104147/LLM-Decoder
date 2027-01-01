@@ -407,6 +407,84 @@ for name in ("mamba", "rwkv6"):
     except ValueError as e:
         check(True, f"{name}: refused with a clear reason ({e})")
 
+# ------------------------------------------------------------------ 3. autograd direction parity, low-mem solve, persistent LoRA export
+import validate_core as vc
+from gguf import GGUFReader as _GR
+
+# Autograd vs central-diff _vjp parity on Llama & Gemma2 (post-norm)
+for fam in ("llama", "gemma2"):
+    fp = tmp / f"ag_{fam}.gguf"
+    arch.write_model(arch.FAMILIES[fam], fp, seed=9)
+    ws_ag = core.extract_workspace(fp, log=q)
+    m_ag, _t = tc.get_model(ws_ag, "edited", q)
+    L_ag = m_ag.n_layer - 1
+    tg_ag = fc.edit_target(m_ag, L_ag, "mlp")
+    seq_ag = [1, 3, 5, 7, 9]
+    st_ag, parts_ag = fc._position_parts(m_ag, tg_ag, seq_ag, 3, L_ag)
+    lg_ag, xf_ag = fc._finish(m_ag, st_ag, fc._resid(m_ag, tg_ag, parts_ag, np.zeros(m_ag.D), L_ag)[None].astype(np.float32), 3, L_ag)
+    _, j_ag = fc._margin(lg_ag, 2)
+    g_ag = fc._direction_autograd(m_ag, tg_ag, parts_ag, 2, j_ag, xf_ag)
+    g_fd = fc._vjp(lambda X: fc._score_diff(m_ag, X, 2, j_ag), xf_ag)
+    if tg_ag["post"]:
+        g_fd = fc._vjp(lambda Y: m_ag._post(np.asarray(Y, np.float32), tg_ag["post"])[0], parts_ag["raw"], g_fd)
+    g_fd = g_fd / (np.linalg.norm(g_fd) + 1e-12)
+    cos = float(np.dot(g_ag, g_fd)) if g_ag is not None else -1.0
+    check(cos > 0.9999, f"autograd direction matches finite-diff _vjp on {fam} (cos={cos:.6f})")
+
+# Low-memory (LazyWeights) surgical solve + persistent LoRA export
+prev_lm = tc.FORCE_LOWMEM
+try:
+    tc.unload()
+    tc.FORCE_LOWMEM = True
+    lp = tmp / "lm_llama.gguf"
+    arch.write_model(arch.FAMILIES["llama"], lp, seed=11)
+    ws_lm = core.extract_workspace(lp, log=q)
+    m_lm, _t = tc.get_model(ws_lm, "edited", q)
+    check(isinstance(m_lm.T, tc.LazyWeights), "FORCE_LOWMEM active for surgical test")
+    seq_lm = [1, 2, 3, 4, 5, 6]
+    A_lm = fc.forced(m_lm, seq_lm)
+    fx_lm = [{"ids": seq_lm, "pos": 4, "target": int(A_lm["top_ids"][4, 1])}]
+    s_lm = fc.solve(ws_lm, fx_lm, layer=m_lm.n_layer - 1, neurons=0, margin=1.0, which="edited", keep=[], check=[], log=q)
+    check(s_lm["fixed"] == 1 and len(m_lm.T.pinned) == 0, "low-memory surgical solve succeeded and restored pinned weights")
+    fc.save(ws_lm, s_lm["sid"], "lm_edit", force=True)
+    exp_lm = vc.export_computed_as_lora(ws_lm, "lm_edit", dtype="F16")
+    rd_lm = _GR(exp_lm["path"])
+    check(bytes(rd_lm.fields["adapter.type"].parts[-1]).decode("utf-8") == "lora",
+          f"persistent LoRA export from surgical edit succeeded ({exp_lm['filename']})")
+finally:
+    tc.FORCE_LOWMEM = prev_lm
+    tc.unload()
+
+# Multi-dataset surgical runner solve_from_mixture
+import dataset_core as _dsc
+md_p = tmp / "md_llama.gguf"
+arch.write_model(arch.FAMILIES["llama"], md_p, seed=13)
+ws_md = core.extract_workspace(md_p, log=q)
+d_md = core.WORKSPACES / ws_md
+meta_md = json.loads((d_md / "metadata.json").read_text(encoding="utf-8"))
+meta_md["tokenizer.chat_template"] = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+                                      "<|im_start|>assistant\n")
+(d_md / "metadata.json").write_text(json.dumps(meta_md), encoding="utf-8")
+fake_mix = {
+    "train": [
+        _dsc.CanonicalExample(ex_id="a:0", source_id="a", category="CatA", kind="qa", question="say one", answer="toe"),
+        _dsc.CanonicalExample(ex_id="b:0", source_id="b", category="CatB", kind="qa", question="say two", answer="hat"),
+        _dsc.CanonicalExample(ex_id="a:1", source_id="a", category="CatA", kind="qa", question="say three", answer="42"),
+    ],
+    "val": [],
+    "per_source": [
+        {"category": "CatA", "mix_pct_target": 60.0},
+        {"category": "CatB", "mix_pct_target": 40.0},
+    ],
+}
+try:
+    s_md = fc.solve_from_mixture(ws_md, fake_mix, mode="general", rank=2, max_fixes=4, max_protect=4, max_tokens=4, log=q)
+    check(s_md["n_fixes"] >= 1 and "CatA" in s_md["categories"] and "CatB" in s_md["categories"],
+          f"solve_from_mixture ran across 2 categories ({s_md['fixed']}/{s_md['n_fixes']} fixed)")
+except ValueError as e:
+    # Only acceptable if the random tiny model happened to guess every answer right
+    check("already answered all" in str(e), f"solve_from_mixture failed unexpectedly: {e}")
+
 tc.unload()
 shutil.rmtree(tmp, ignore_errors=True)
 shutil.rmtree(arch.TMP, ignore_errors=True)

@@ -34,6 +34,9 @@ import test_core as tst
 import validate_core as vc
 import codegen as cg
 import study_core as sc
+import dataset_core as dsc
+import recommend_core as rcc
+import lora_core as lrc
 
 PORT = 8765
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -75,10 +78,14 @@ TITLES = {"trace_effects": "measuring which layers decided a token", "recommend"
           "import_xlsx": "reading the Excel workbook", "add_layers": "adding layers", "add_tokens": "adding tokens",
           "insert_slices": "inserting rows / columns", "undo_last": "undoing a change",
           "install_to_lmstudio": "adding the model to LM Studio", "logit_lens": "running the logit lens",
-          "relink_source": "checking the model file"}
+          "relink_source": "checking the model file",
+          "recommend_mix": "analysing weights & probing datasets",
+          "train_lora": "training LoRA adapter",
+          "surgical_mixture": "running multi-dataset weight surgery"}
 KEEP_JOBS = 20          # finished jobs remembered (the page reads a job's result right after it ends)
 RUNNING = {}            # the job holding BUSY: {"job", "title", "started"}
-STOPPABLE = {"trace_effects", "reply_effects", "trace_reply_effects", "recommend", "analyze", "solve", "run", "check", "search"}   # loops that call check_stop()
+STOPPABLE = {"trace_effects", "reply_effects", "trace_reply_effects", "recommend", "analyze", "solve", "run", "check", "search",
+             "recommend_mix", "train_lora", "surgical_mixture"}   # loops that call check_stop()
 
 
 def start_job(fn, *args, stream=False, title=None, stoppable=None, **kwargs):
@@ -1256,6 +1263,198 @@ def trace_effects(ws, tid, pos):
 def readme(ws):
     d = ws_dir(ws)
     return jsonify({"text": (d / "README_FOR_AI.md").read_text(encoding="utf-8"), "path": str(d)})
+
+
+# ------------------------------------------------------------------ Universal Datasets, Recommender, LoRA & Multi-Dataset Surgery
+
+@app.post("/api/datasets/hf/search")
+def datasets_hf_search():
+    b = body()
+    q = str(b.get("query", "")).strip()
+    if not q:
+        return jsonify({"results": []})
+    try:
+        res = dsc.hf_search(q, limit=_num_arg(b, "limit", 12, int), hf_token=b.get("hf_token") or None)
+        return jsonify({"results": res})
+    except ValueError as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/datasets/hf/inspect")
+def datasets_hf_inspect():
+    b = body()
+    try:
+        info = dsc.hf_inspect(
+            str(b.get("repo", "")),
+            config=b.get("config") or None,
+            split=b.get("split") or None,
+            hf_token=b.get("hf_token") or None,
+        )
+        return jsonify(info)
+    except ValueError as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/datasets/local/upload")
+def datasets_local_upload():
+    try:
+        if request.files and "file" in request.files:
+            f = request.files["file"]
+            raw = f.read()
+            if len(raw) > 200 * 1024 * 1024:
+                return err("File too large (max 200 MB).", 400)
+            return jsonify(dsc.save_uploaded_dataset(f.filename or "dataset.jsonl", raw))
+        b = body()
+        filename = str(b.get("filename") or "dataset.jsonl")
+        text = str(b.get("text") or "")
+        if not text.strip():
+            return err("Dataset content is empty.", 400)
+        return jsonify(dsc.save_uploaded_dataset(filename, text.encode("utf-8")))
+    except (ValueError, json.JSONDecodeError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/datasets/preview-mix")
+def datasets_preview_mix():
+    try:
+        spec = dsc.DatasetMixtureSpec.from_dict(body())
+        return jsonify(dsc.preview_mixture(spec))
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/recommend")
+def surgery_recommend(ws):
+    ws_dir(ws)
+    b = body()
+    sources = b.get("sources") or []
+    if not isinstance(sources, list) or not sources:
+        return err("Add at least one dataset before requesting a recommendation.", 400)
+    preset = str(b.get("preset") or "balanced")
+    which = "original" if b.get("which") == "original" else "edited"
+    probe_n = max(4, min(32, _num_arg(b, "probe_n", 16, int)))
+    hf_token = b.get("hf_token") or None
+
+    def recommend_mix(log, emit, cancel):
+        return rcc.recommend_mix_and_plan(
+            ws, sources, preset=preset, which=which, probe_n=probe_n,
+            hf_token=hf_token, log=log, emit=emit, cancel=cancel,
+        )
+
+    return job_response(start_job(recommend_mix, stream=True, title="analysing weights & probing datasets", stoppable=True))
+
+
+@app.post("/api/ws/<ws>/surgery/lora/train")
+def surgery_lora_train(ws):
+    ws_dir(ws)
+    b = body()
+    try:
+        mix_spec = dsc.DatasetMixtureSpec.from_dict(b.get("mixture") or {})
+        cfg = lrc.LoraTrainConfig.from_dict(b.get("config") or {})
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+    hf_token = b.get("hf_token") or None
+
+    def train_lora(log, emit, cancel):
+        mix = dsc.build_mixture(mix_spec, hf_token=hf_token, log=log, cancel=cancel)
+        return lrc.train_lora(ws, mix, cfg, log=log, emit=emit, cancel=cancel)
+
+    return job_response(start_job(train_lora, stream=True, title=f"training adapter '{cfg.name}'", stoppable=True))
+
+
+@app.get("/api/ws/<ws>/surgery/lora")
+def surgery_lora_list(ws):
+    ws_dir(ws)
+    return jsonify(lrc.list_adapters(ws))
+
+
+@app.delete("/api/ws/<ws>/surgery/lora/<name>")
+@when_idle
+def surgery_lora_delete(ws, name):
+    ws_dir(ws)
+    try:
+        return jsonify(lrc.delete_adapter(ws, name))
+    except ValueError as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/lora/<name>/export-adapter")
+def surgery_lora_export(ws, name):
+    ws_dir(ws)
+    b = body()
+    dtype = str(b.get("dtype") or "F16").upper()
+    try:
+        return jsonify(lrc.export_lora_gguf(ws, name, dtype=dtype))
+    except (ValueError, FileNotFoundError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/lora/<name>/apply")
+@when_idle
+def surgery_lora_apply(ws, name):
+    ws_dir(ws)
+    b = body()
+    cname = (str(b.get("computed_name") or "").strip() or None)
+    try:
+        res = lrc.apply_lora_to_workspace(ws, name, computed_name=cname)
+        return jsonify({**res, "computed": fc.list_saved(ws), "pending": core.pending_changes(ws)})
+    except (ValueError, FileNotFoundError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/surgical/run")
+def surgery_surgical_run(ws):
+    ws_dir(ws)
+    b = body()
+    try:
+        mix_spec = dsc.DatasetMixtureSpec.from_dict(b.get("mixture") or {})
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+    opts = b.get("options") or {}
+    hf_token = b.get("hf_token") or None
+
+    def surgical_mixture(log, emit, cancel):
+        mix = dsc.build_mixture(mix_spec, hf_token=hf_token, log=log, cancel=cancel)
+        return fc.solve_from_mixture(
+            ws, mix,
+            layer=_num_arg(opts, "layer", None, int),
+            part="attn" if opts.get("part") == "attn" else "mlp",
+            mode="exact" if opts.get("mode") == "exact" else "general",
+            rank=max(1, min(64, _num_arg(opts, "rank", 4, int))),
+            strength=max(0.0, _num_arg(opts, "strength", 0.5)),
+            margin=max(0.1, _num_arg(opts, "margin", 1.0)),
+            max_fixes=max(1, min(fc.MAX_FIXES, _num_arg(opts, "max_fixes", 64, int))),
+            max_protect=max(0, min(256, _num_arg(opts, "max_protect", 64, int))),
+            max_tokens=max(4, min(256, _num_arg(opts, "max_tokens", 64, int))),
+            which="original" if opts.get("which") == "original" else "edited",
+            emit=emit, cancel=cancel, log=log,
+        )
+
+    return job_response(start_job(surgical_mixture, stream=True, title="running multi-dataset weight surgery", stoppable=True))
+
+
+@app.post("/api/ws/<ws>/fix/<name>/export-lora")
+def fix_export_lora(ws, name):
+    ws_dir(ws)
+    b = body()
+    dtype = str(b.get("dtype") or "F16").upper()
+    try:
+        return jsonify(vc.export_computed_as_lora(ws, name, dtype=dtype))
+    except (ValueError, FileNotFoundError) as e:
+        return err(str(e), 400)
+
+
+@app.get("/api/ws/<ws>/exports/<filename>")
+def download_export(ws, filename):
+    d = ws_dir(ws)
+    safe = Path(filename).name
+    if safe != filename or "/" in filename or "\\" in filename or ".." in filename:
+        return err("Invalid export filename.", 400)
+    exp_dir = d / "exports"
+    target = exp_dir / safe
+    if not target.is_file():
+        abort(404, f"Export file '{safe}' not found.")
+    return send_from_directory(exp_dir, safe, as_attachment=True, download_name=safe)
 
 
 if __name__ == "__main__":

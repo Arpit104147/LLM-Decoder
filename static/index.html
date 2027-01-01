@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LLM Decoder</title>
+<link rel="stylesheet" href="/static/surgery.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3Cpath d='M9 10h4v4H9zm5 4h4v4h-4zm5-4h4v4h-4zM9 18h4v4H9zm10 0h4v4h-4z' fill='white'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -416,6 +417,7 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
         <button class="tab" data-tab="inspect">Inspect</button>
         <button class="tab" data-tab="chat">Chat &amp; trace</button>
         <button class="tab" data-tab="test">Test</button>
+        <button class="tab" data-tab="surgery">Surgery &amp; Adapters</button>
         <button class="tab" data-tab="export">Changes &amp; Export <span class="count hidden" id="chgCount"></span></button>
       </div>
 
@@ -520,6 +522,8 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
         <div class="card" id="tsFix"></div>
         <div class="card" id="tsEdits"></div>
       </section>
+
+      <section id="tab-surgery" class="hidden"></section>
 
       <section id="tab-export" class="hidden">
         <div class="card">
@@ -796,10 +800,11 @@ function setTab(tab, force, noAuto) {
   if (!force && tab !== S.tab && !leaveOK()) return;
   S.tab = tab;
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  for (const t of ["overview", "metadata", "weights", "grow", "inspect", "chat", "test", "export"]) $("#tab-" + t).classList.toggle("hidden", t !== tab);
+  for (const t of ["overview", "metadata", "weights", "grow", "inspect", "chat", "test", "surgery", "export"]) $("#tab-" + t).classList.toggle("hidden", t !== tab);
   if (tab === "inspect") renderInspect();
   if (tab === "chat") renderChat();
   if (tab === "test") renderTest();
+  if (tab === "surgery" && window.renderSurgery) window.renderSurgery();
   if (tab === "metadata") { S.metaView === "code" ? loadCode() : loadMeta(); }
   if (tab === "weights" && !G.t && S.data && !noAuto) { const first = S.data.tensors.find(t => t.name === "token_embd.weight") || S.data.tensors[0]; if (first) openTensor(first.name); }
   if (tab === "grow") renderGrow();
@@ -2479,5 +2484,6 @@ fetch("/api/app").then(r => r.json()).then(a => {
 <script src="/static/study.js"></script>
 <script src="/static/film.js"></script>
 <script src="/static/architecture.js"></script>
+<script src="/static/surgery.js"></script>
 </body>
 </html>

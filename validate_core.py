@@ -117,8 +117,16 @@ def lora_factors(model, patches, tol=1e-7):
     return out
 
 
-def write_lora(path, arch, factors):
+def write_lora(path, arch, factors, dtype="F32"):
     """A llama.cpp LoRA adapter file (alpha 0: the adapter's scale is used as is)."""
+    dt = str(dtype or "F32").upper()
+    if dt not in ("F16", "BF16", "F32", "Q8_0"):
+        raise ValueError(f"Unsupported adapter dtype {dt!r}. Use F16, BF16, F32, or Q8_0.")
+    if dt == "Q8_0":
+        for name, (A, _B, _e) in factors.items():
+            r, n_in = A.shape
+            if r % 32 != 0 or n_in % 32 != 0:
+                raise ValueError(f"Q8_0 LoRA requires rank and width divisible by 32 (got r={r}, width={n_in} on {name}). Use F16.")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     w = GGUFWriter(str(path), arch)
@@ -126,13 +134,57 @@ def write_lora(path, arch, factors):
     w.add_string("adapter.type", "lora")
     w.add_float32("adapter.lora.alpha", 0.0)
     for name, (A, B, _e) in factors.items():
-        w.add_tensor(name + ".lora_a", np.ascontiguousarray(A))
-        w.add_tensor(name + ".lora_b", np.ascontiguousarray(B))
+        a_f = np.ascontiguousarray(A, dtype=np.float32)
+        b_f = np.ascontiguousarray(B, dtype=np.float32)
+        if dt == "F32":
+            w.add_tensor(name + ".lora_a", a_f)
+            w.add_tensor(name + ".lora_b", b_f)
+        elif dt == "F16":
+            w.add_tensor(name + ".lora_a", a_f.astype(np.float16))
+            w.add_tensor(name + ".lora_b", b_f.astype(np.float16))
+        else:
+            da, ra, _, _ = core._encode(a_f, a_f.shape, dt)
+            db, rb, _, _ = core._encode(b_f, b_f.shape, dt)
+            w.add_tensor(name + ".lora_a", da, raw_dtype=ra)
+            w.add_tensor(name + ".lora_b", db, raw_dtype=rb)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
     return path
+
+
+def export_computed_as_lora(ws, edit_name, dtype="F16", out_path=None):
+    """Permanently export any saved computed edit (surgical column patch OR lora_v1 adapter) as a llama.cpp .lora.gguf."""
+    import re
+    if not re.fullmatch(r"[\w-]{1,60}", str(edit_name or "")):
+        raise ValueError("Bad computed edit name")
+    d = core.workspace_dir(ws)
+    npz_path = d / "computed" / f"{edit_name}.npz"
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"Saved edit '{edit_name}' not found.")
+    meta = core.load_user_metadata(d)
+    arch = meta["general.architecture"]
+    entries = core.read_computed_entries(npz_path)
+    if entries and all(e[0] == "lora" for e in entries):
+        factors = {name: (la, lb, 0.0) for _, name, _ex, la, lb in entries}
+    else:
+        patches = [{"tensor": name, "expert": ex, "cols": cols, "delta": delta}
+                   for kind, name, ex, cols, delta in entries if kind == "cols"]
+        model, _tok = tc.get_model(ws, "original", log=lambda m: None)
+        factors = lora_factors(model, patches)
+    if not factors:
+        raise ValueError(f"Saved edit '{edit_name}' contains no non-zero LoRA-exportable changes.")
+    out = Path(out_path) if out_path else (d / "exports" / f"{edit_name}.lora.gguf")
+    write_lora(out, arch, factors, dtype=dtype)
+    return {
+        "path": str(out),
+        "filename": out.name,
+        "size_bytes": int(out.stat().st_size),
+        "dtype": str(dtype or "F16").upper(),
+        "n_tensors": 2 * len(factors),
+        "download_url": f"/api/ws/{ws}/exports/{out.name}",
+    }
 
 
 # ------------------------------------------------------------------ asking the questions

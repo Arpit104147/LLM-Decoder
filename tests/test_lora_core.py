@@ -1,0 +1,197 @@
+"""Offline mathematical parity & end-to-end tests for lora_core.py (stdlib unittest)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from gguf import GGUFReader
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import codegen_pytorch as cpt
+import dataset_core as dsc
+import gguf_core as core
+import lora_core as lrc
+import trace_core as tc
+from tests.test_codegen_pytorch import write_smollm2_mini_gguf
+
+
+class TestLoraCore(unittest.TestCase):
+    def test_quantized_base_linear_gradient_parity(self):
+        rng = np.random.default_rng(123)
+        in_f, out_f, r = 64, 48, 4
+        w_np = (rng.standard_normal((out_f, in_f)) * 0.1).astype(np.float32)
+        b_np = (rng.standard_normal(out_f) * 0.05).astype(np.float32)
+        x_np = (rng.standard_normal((2, 5, in_f)) * 0.2).astype(np.float32)
+        a_np = (rng.standard_normal((r, in_f)) * 0.1).astype(np.float32)
+        lb_np = (rng.standard_normal((out_f, r)) * 0.1).astype(np.float32)
+        scale = 2.0
+
+        # Reference standard nn.Linear + LoRA
+        x_ref = torch.tensor(x_np, requires_grad=True)
+        w_ref = torch.tensor(w_np, requires_grad=False)
+        b_ref = torch.tensor(b_np, requires_grad=False)
+        a_ref = nn.Parameter(torch.tensor(a_np))
+        lb_ref = nn.Parameter(torch.tensor(lb_np))
+        y_ref = F.linear(x_ref, w_ref, b_ref) + scale * F.linear(F.linear(x_ref, a_ref), lb_ref)
+        loss_ref = (y_ref ** 2).mean()
+        loss_ref.backward()
+
+        # QuantizedBaseLinear backed by _WeightLRUCache (zero base grad!)
+        dummy_spec = mock.Mock(has_scale_tensors=False, rope_gguf_interleaved=False)
+        cache = lrc._WeightLRUCache({}, budget_bytes=64 * 1024 * 1024, spec=dummy_spec, extra_edits={"w": w_np})
+        qmod = lrc.QuantizedBaseLinear(in_f, out_f, "w", cache, bias=torch.tensor(b_np))
+        qmod.attach_lora(r, alpha=r * scale)
+        with torch.no_grad():
+            qmod.lora_a.copy_(torch.tensor(a_np))
+            qmod.lora_b.copy_(torch.tensor(lb_np))
+        x_q = torch.tensor(x_np, requires_grad=True)
+        y_q = qmod(x_q)
+        loss_q = (y_q ** 2).mean()
+        loss_q.backward()
+
+        self.assertLess(float((y_q - y_ref).abs().max().item()), 1e-5)
+        self.assertLess(float((x_q.grad - x_ref.grad).abs().max().item()), 1e-5)
+        self.assertLess(float((qmod.lora_a.grad - a_ref.grad).abs().max().item()), 1e-5)
+        self.assertLess(float((qmod.lora_b.grad - lb_ref.grad).abs().max().item()), 1e-5)
+        # Base weights must have zero parameter storage in qmod
+        self.assertEqual(set(n for n, _ in qmod.named_parameters()), {"lora_a", "lora_b"})
+
+    def test_rope_inverse_permutation_roundtrip_parity(self):
+        """MANDATORY: PyTorch(W_hf + s * B_hf @ A) == trace_core(W_gguf + s * (P^-1 B_hf) @ A) within < 1e-4."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_f32.gguf", quant="F32")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                model, spec, tok, meta, proj_map, cache = lrc.load_quantized_base_model(ws, which="original", log=lambda m: None)
+                self.assertTrue(spec.rope_gguf_interleaved)
+
+                torch.manual_seed(7)
+                r, alpha = 4, 8.0
+                scale = alpha / r
+                q_mod = model.model.layers[0].self_attn.q_proj
+                k_mod = model.model.layers[0].self_attn.k_proj
+                q_mod.attach_lora(r, alpha)
+                k_mod.attach_lora(r, alpha)
+                with torch.no_grad():
+                    q_mod.lora_a.normal_(0, 0.15)
+                    q_mod.lora_b.normal_(0, 0.15)
+                    k_mod.lora_a.normal_(0, 0.15)
+                    k_mod.lora_b.normal_(0, 0.15)
+
+                ids = [1, 5, 9, 13, 21, 30]
+                x = torch.tensor([ids], dtype=torch.long)
+                with torch.no_grad():
+                    logits_pt = model(input_ids=x).logits[0].numpy()
+
+                # Save adapter via _save_adapter_bundle (applies P^-1 to B_hf!) and merge into F32 GGUF
+                attached = [("blk.0.attn_q.weight", q_mod), ("blk.0.attn_k.weight", k_mod)]
+                cfg = lrc.LoraTrainConfig(name="rope_test", rank=r, lora_alpha=alpha)
+                lrc._save_adapter_bundle(ws, cfg, spec, attached, lrc._snapshot_lora_state(attached),
+                                         [], None, None, None, 100, 0.1)
+                lrc.apply_lora_to_workspace(ws, "rope_test", computed_name="rope_patch")
+                merged_path = tmp_path / "merged_exact.gguf"
+                core.export_gguf(ws, out_path=merged_path, log=lambda m: None, exact=True, record=False)
+
+                tc_model, _tc_tok, _tc_meta = tc.load_file(merged_path)
+                st, rec = tc.State(tc_model.n_layer), tc.NullRecorder()
+                xf = tc_model.forward(ids, st, rec)
+                logits_gguf = tc_model.logits(xf)
+                diff = float(np.max(np.abs(logits_pt - logits_gguf)))
+                self.assertLess(diff, 1e-4, f"RoPE P^-1 round-trip mismatch: max_abs={diff}")
+
+    def test_train_five_categories_export_f16_and_same_bit_q8_merge(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_q8.gguf", quant="Q8_0")[0]
+            specs = []
+            for i, (cat, pct) in enumerate([("Math", 25.0), ("Code", 25.0), ("Reason", 25.0), ("Chat", 12.5), ("Facts", 12.5)]):
+                p = tmp_path / f"{cat.lower()}.jsonl"
+                if cat == "Chat":
+                    lines = [json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "123"}]}) for _ in range(8)]
+                elif cat == "Facts":
+                    lines = [json.dumps({"text": "123 true mars venus"}) for _ in range(8)]
+                else:
+                    lines = [json.dumps({"question": f"{cat} Q", "answer": "123"}) for _ in range(8)]
+                p.write_text("\n".join(lines), encoding="utf-8")
+                specs.append(dsc.DatasetSourceSpec(
+                    source_id=f"d{i}", category=cat, origin="local", local_path=str(p),
+                    take_mode="percent", take_value=100.0, mix_pct=pct,
+                ))
+
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                mix = dsc.build_mixture(dsc.DatasetMixtureSpec(sources=specs, total_samples=40, val_ratio=0.2, seed=42), log=lambda m: None)
+                cfg = lrc.LoraTrainConfig(
+                    name="mix5", rank=4, lora_alpha=16.0,
+                    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "down_proj"],
+                    learning_rate=8e-3, epochs=4, micro_batch_size=2, grad_accum_steps=2,
+                    max_seq_len=64, eval_every_steps=4, cache_budget_mb=64,
+                )
+                meta = lrc.train_lora(ws, mix, cfg, log=lambda m: None)
+                self.assertTrue(len(meta["history"]) >= 4)
+                first_loss = meta["history"][0]["train_loss"]
+                last_loss = meta["history"][-1]["train_loss"]
+                self.assertLess(last_loss, first_loss * 0.75, f"Expected loss drop: {first_loss} -> {last_loss}")
+
+                # Standalone F16 llama.cpp LoRA .gguf
+                exp = lrc.export_lora_gguf(ws, "mix5", dtype="F16")
+                rd = GGUFReader(exp["path"])
+                self.assertEqual(bytes(rd.fields["general.type"].parts[-1]).decode("utf-8"), "adapter")
+                self.assertEqual(bytes(rd.fields["adapter.type"].parts[-1]).decode("utf-8"), "lora")
+                t_names = {t.name for t in rd.tensors}
+                self.assertIn("blk.0.attn_q.weight.lora_a", t_names)
+                self.assertIn("blk.0.attn_q.weight.lora_b", t_names)
+
+                # Q8_0 guard: rank=4 MUST fail cleanly
+                with self.assertRaisesRegex(ValueError, "divisible by 32"):
+                    lrc.export_lora_gguf(ws, "mix5", dtype="Q8_0")
+
+                # Factored lora_v1 patch -> Same-Bit Q8_0 merged GGUF export!
+                lrc.apply_lora_to_workspace(ws, "mix5")
+                orig_rd = GGUFReader(gguf_path)
+                orig_types = {t.name: t.tensor_type.name for t in orig_rd.tensors}
+                orig_emb = np.array(next(t for t in orig_rd.tensors if t.name == "token_embd.weight").data)
+                del orig_rd
+
+                merged_q8 = tmp_path / "merged_q8.gguf"
+                core.export_gguf(ws, out_path=merged_q8, log=lambda m: None, exact=False, record=False)
+                m_rd = GGUFReader(merged_q8)
+                merged_types = {t.name: t.tensor_type.name for t in m_rd.tensors}
+                self.assertEqual(merged_types, orig_types)
+                merged_emb = np.array(next(t for t in m_rd.tensors if t.name == "token_embd.weight").data)
+                # Untouched tensor MUST be byte-for-byte identical
+                self.assertTrue(np.array_equal(orig_emb, merged_emb))
+
+    def test_q8_0_adapter_succeeds_when_rank_32_aligned(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            gguf_path = write_smollm2_mini_gguf(tmp_path / "mini_q8_r32.gguf", quant="Q8_0")[0]
+            with mock.patch.object(core, "WORKSPACES", tmp_path / "workspaces"):
+                ws = core.extract_workspace(gguf_path, log=lambda m: None)
+                adir = lrc.adapters_dir(ws) / "r32"
+                adir.mkdir(parents=True, exist_ok=True)
+                rng = np.random.default_rng(0)
+                a = rng.standard_normal((32, 64)).astype(np.float32) * 0.01
+                b = rng.standard_normal((64, 32)).astype(np.float32) * 0.01
+                np.savez(adir / "adapter_weights.npz", n=np.array(1), rank=np.array(32), scale=np.array(1.0, np.float32),
+                         tensor0=np.array("blk.0.attn_output.weight"), lora_a0=a, lora_b0=b)
+                (adir / "adapter_meta.json").write_text(json.dumps({"name": "r32", "arch": "llama", "rank": 32}), encoding="utf-8")
+                exp = lrc.export_lora_gguf(ws, "r32", dtype="Q8_0")
+                rd = GGUFReader(exp["path"])
+                self.assertTrue(all(t.tensor_type.name == "Q8_0" for t in rd.tensors))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

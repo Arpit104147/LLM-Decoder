@@ -1599,12 +1599,37 @@ def computed_patches(d):
     return sorted(q.glob("*.npz")) if q.is_dir() else []
 
 
-def read_computed(path):
-    """[(tensor, expert or -1, columns, values to add)] of one computed edit file (old single-patch files too)."""
+def read_computed_entries(path):
+    """Tagged entries of a computed edit file:
+      ("cols", tensor, expert_or_minus1, cols, delta)
+      ("lora", tensor, -1, lora_a [r, n_in], lora_b [n_out, r])
+    """
     with np.load(path) as z:
+        if "format" in z.files and str(z["format"]) == "lora_v1":
+            return [
+                ("lora", str(z[f"tensor{i}"]), -1, np.asarray(z[f"lora_a{i}"], np.float32),
+                 np.asarray(z[f"lora_b{i}"], np.float32))
+                for i in range(int(z["n"]))
+            ]
         if "n" not in z.files:
-            return [(str(z["tensor"]), -1, z["cols"], z["delta"])]
-        return [(str(z[f"tensor{i}"]), int(z[f"expert{i}"]), z[f"cols{i}"], z[f"delta{i}"]) for i in range(int(z["n"]))]
+            return [("cols", str(z["tensor"]), -1, z["cols"], z["delta"])]
+        return [("cols", str(z[f"tensor{i}"]), int(z[f"expert{i}"]), z[f"cols{i}"], z[f"delta{i}"])
+                for i in range(int(z["n"]))]
+
+
+def read_computed(path):
+    """[(tensor, expert or -1, columns, values to add)] of one computed edit file (old single-patch & lora_v1)."""
+    out = []
+    for entry in read_computed_entries(path):
+        if entry[0] == "lora":
+            _, name, _ex, la, lb = entry
+            delta = (lb.astype(np.float32) @ la.astype(np.float32))
+            cols = np.arange(delta.shape[1], dtype=np.int64)
+            out.append((name, -1, cols, delta))
+        else:
+            _, name, expert, cols, delta = entry
+            out.append((name, expert, cols, delta))
+    return out
 
 
 def script_has_code(d):
@@ -1764,16 +1789,30 @@ def _apply_all_edits(d, ot, man, log=print, extra_computed=()):
                 mod.edit(w)
         except Exception:
             raise RuntimeError("edit_weights.py failed:\n" + traceback.format_exc(limit=-3))
-    for p in patches:                                  # Fix answers (computed edits): added last
-        for name, expert, cols, delta in read_computed(p):
-            if name not in w:
-                raise RuntimeError(f"Computed edit {p.stem}: no tensor named {name!r}")
-            arr = w[name]
-            M = arr[expert] if expert >= 0 and arr.ndim == 3 and expert < arr.shape[0] else (arr if expert < 0 else None)
-            if M is None or M.ndim != 2 or delta.shape != (M.shape[0], len(cols)) or (len(cols) and cols.max() >= M.shape[1]):
-                raise RuntimeError(f"Computed edit {p.stem} doesn't fit {name} {arr.shape} (the model changed?)")
-            M[:, cols] += delta.astype(M.dtype)
-            log(f"Computed edit {p.stem}: {name}{f' expert {expert}' if expert >= 0 else ''}, {len(cols)} column(s)")
+    for p in patches:                                  # Fix answers / LoRA factored patches: added last
+        for entry in read_computed_entries(p):
+            if entry[0] == "lora":
+                _, name, _ex, la, lb = entry
+                if name not in w:
+                    raise RuntimeError(f"Computed adapter {p.stem}: no tensor named {name!r}")
+                arr = w[name]
+                if arr.ndim != 2 or la.ndim != 2 or lb.ndim != 2 or lb.shape[0] != arr.shape[0] or la.shape[1] != arr.shape[1] or lb.shape[1] != la.shape[0]:
+                    raise RuntimeError(f"Computed adapter {p.stem} doesn't fit {name} {arr.shape} (the model changed?)")
+                # Chunked row add avoids allocating a temporary float64 matrix on huge projections
+                delta = (lb.astype(np.float32) @ la.astype(np.float32))
+                arr += delta.astype(arr.dtype, copy=False)
+                del delta
+                log(f"Computed adapter {p.stem}: {name} (rank {la.shape[0]})")
+            else:
+                _, name, expert, cols, delta = entry
+                if name not in w:
+                    raise RuntimeError(f"Computed edit {p.stem}: no tensor named {name!r}")
+                arr = w[name]
+                M = arr[expert] if expert >= 0 and arr.ndim == 3 and expert < arr.shape[0] else (arr if expert < 0 else None)
+                if M is None or M.ndim != 2 or delta.shape != (M.shape[0], len(cols)) or (len(cols) and cols.max() >= M.shape[1]):
+                    raise RuntimeError(f"Computed edit {p.stem} doesn't fit {name} {arr.shape} (the model changed?)")
+                M[:, cols] += delta.astype(M.dtype)
+                log(f"Computed edit {p.stem}: {name}{f' expert {expert}' if expert >= 0 else ''}, {len(cols)} column(s)")
     for name, arr in w._cache.items():
         base = entry_full(d, ot, w._e[name])
         dmask = ~((arr == base) | (np.isnan(arr) & np.isnan(base)))

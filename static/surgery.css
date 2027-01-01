@@ -1,0 +1,66 @@
+/* Scoped styles for the Surgery & Adapters tab matching LLM Decoder's theme tokens. */
+#tab-surgery .sg-step {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent-text);
+  font-weight: 700; font-size: 12px; margin-right: 8px;
+}
+#tab-surgery .sg-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+#tab-surgery .sg-head h2 { display: flex; align-items: center; margin: 0; }
+#tab-surgery .sg-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#tab-surgery .sg-bar {
+  display: flex; width: 100%; height: 14px; border-radius: 7px; overflow: hidden;
+  background: var(--sunken); border: 1px solid var(--line); margin: 10px 0 6px;
+}
+#tab-surgery .sg-bar-seg { height: 100%; transition: width .15s ease; }
+#tab-surgery .sg-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
+#tab-surgery .sg-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+#tab-surgery .sg-preview {
+  background: var(--surface2); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 10px; margin-top: 10px;
+}
+#tab-surgery .sg-results {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+}
+#tab-surgery .sg-hit {
+  border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius);
+  padding: 5px 9px; font-size: 12px; cursor: pointer;
+}
+#tab-surgery .sg-hit:hover { border-color: var(--accent); background: var(--accent-soft); }
+#tab-surgery .sg-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+#tab-surgery .sg-pill {
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px;
+  border: 1px solid var(--line); background: var(--surface2); color: var(--text);
+}
+#tab-surgery .sg-pill.ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+#tab-surgery .sg-pill.warn { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+#tab-surgery .sg-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px; margin: 10px 0;
+}
+#tab-surgery .sg-metric {
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 7px 10px; background: var(--surface2);
+}
+#tab-surgery .sg-metric span { display: block; font-size: 11px; color: var(--muted); }
+#tab-surgery .sg-metric b { font-family: var(--mono); font-size: 14px; }
+#tab-surgery .sg-chart {
+  width: 100%; height: 150px; background: var(--surface2); border: 1px solid var(--line);
+  border-radius: var(--radius); margin-top: 8px; display: block;
+}
+#tab-surgery details.sg-adv {
+  margin-top: 10px; border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 7px 10px; background: var(--surface2);
+}
+#tab-surgery details.sg-adv summary { cursor: pointer; font-weight: 600; font-size: 12px; color: var(--muted); }
+#tab-surgery .sg-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px; margin-top: 10px;
+}
+#tab-surgery .sg-field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
+#tab-surgery .sg-field input, #tab-surgery .sg-field select { width: 100%; }
+#tab-surgery .sg-log {
+  margin-top: 8px; max-height: 150px; overflow: auto; font-family: var(--mono); font-size: 11.5px;
+  background: var(--sunken); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px;
+  white-space: pre-wrap;
+}
+#tab-surgery .sg-help { font-size: 11.5px; color: var(--muted); margin: 4px 0 0; }
