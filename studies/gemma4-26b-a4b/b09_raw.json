@@ -1,0 +1,135 @@
+{
+  "started_at": "2027-01-02T00:51:05+0530",
+  "mem_avail_start_gb": 25.28,
+  "cluster_bundle": {
+    "files": [
+      "train_distributed.py",
+      "dsir_shard_config.json",
+      "requirements_gpu.txt",
+      "README_RUN.md"
+    ],
+    "rc": 0,
+    "stdout": "Dry-run OK: exported /tmp/g4_cluster_hcfhc5b9/dry.lora.gguf\n",
+    "stderr": ""
+  },
+  "sampling_seed": {
+    "s1": "**Eventide Nomad**",
+    "s2": "**Eventide Nomad**",
+    "s3": "**Eventide Voyager**",
+    "exact_same_seed": true,
+    "diff_seed_differs": true
+  },
+  "custom_stop": {
+    "stop_type": "word",
+    "stopping_word": "5",
+    "content": "1, 2, 3, 4, "
+  },
+  "mini_reasoning_6": {
+    "hits": 6,
+    "total": 6,
+    "rows": [
+      {
+        "id": "gsm1",
+        "expected": "26",
+        "reply": "26",
+        "hit": true
+      },
+      {
+        "id": "gsm2",
+        "expected": "150",
+        "reply": "150",
+        "hit": true
+      },
+      {
+        "id": "gsm3",
+        "expected": "5",
+        "reply": "5",
+        "hit": true
+      },
+      {
+        "id": "logic1",
+        "expected": "carol",
+        "reply": "Carol",
+        "hit": true
+      },
+      {
+        "id": "code1",
+        "expected": "5",
+        "reply": "5",
+        "hit": true
+      },
+      {
+        "id": "fact1",
+        "expected": "gold",
+        "reply": "Gold",
+        "hit": true
+      }
+    ]
+  },
+  "elapsed_s": 160.52,
+  "findings": [
+    {
+      "check": "generated_numpy_model_py_ast",
+      "status": "PASS",
+      "detail": "lines=1843, bytes=82384, all_markers=True"
+    },
+    {
+      "check": "scale_core_cluster_bundle_gemma4",
+      "status": "PASS",
+      "detail": {
+        "files": [
+          "train_distributed.py",
+          "dsir_shard_config.json",
+          "requirements_gpu.txt",
+          "README_RUN.md"
+        ],
+        "rc": 0,
+        "stdout": "Dry-run OK: exported /tmp/g4_cluster_hcfhc5b9/dry.lora.gguf\n",
+        "stderr": ""
+      }
+    },
+    {
+      "check": "gguf_core_moe_3d_schema_check",
+      "status": "PASS",
+      "detail": "has_read_computed_entries=True"
+    },
+    {
+      "check": "sampling_seed_reproducibility",
+      "status": "PASS",
+      "detail": {
+        "s1": "**Eventide Nomad**",
+        "s2": "**Eventide Nomad**",
+        "s3": "**Eventide Voyager**",
+        "exact_same_seed": true,
+        "diff_seed_differs": true
+      }
+    },
+    {
+      "check": "sampling_custom_stop_string",
+      "status": "PASS",
+      "detail": {
+        "stop_type": "word",
+        "stopping_word": "5",
+        "content": "1, 2, 3, 4, "
+      }
+    },
+    {
+      "check": "sampling_minp_repeat_penalty",
+      "status": "PASS",
+      "detail": "'**Eventide Wanderer**'"
+    },
+    {
+      "check": "sse_mid_stream_abort_recovery",
+      "status": "PASS",
+      "detail": {
+        "chunks_before_abort": 4,
+        "post_abort_reply": "2 + 2 = 4"
+      }
+    },
+    {
+      "check": "mini_reasoning_benchmark_6",
+      "status": "PASS",
+      "detail": "6/6: [('gsm1', True, '26'), ('gsm2', True, '150'), ('gsm3', True, '5'), ('logic1', True, 'Carol'), ('code1', True, '5'), ('fact1', True, 'Gold')]"
+    }
+  ]
+}

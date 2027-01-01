@@ -160,10 +160,11 @@ def pytorch_supported(path) -> dict:
     meta, tensors = m["meta"], m["tensors"]
     arch = meta.get("general.architecture")
     if arch not in FAMILY_PREFIX:
+        t2_archs = ("qwen2moe", "qwen3moe", "olmoe", "granitemoe", "deepseek2", "mistral4", "glm4moe")
         return {"supported": False,
                 "reason": f"Native PyTorch specialization for '{arch}' is scheduled for Tier 2/3; "
                           "NumPy model.py and the local llama.cpp runner are ready now.",
-                "tier": 2}
+                "tier": 2 if str(arch or "").lower() in t2_archs else 3}
     if any(name.endswith(".ffn_gate_inp.weight") for name in tensors):
         return {"supported": False,
                 "reason": f"This '{arch}' checkpoint uses Mixture-of-Experts layers (Tier 2); "

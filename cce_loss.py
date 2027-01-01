@@ -38,17 +38,25 @@ class _CutCrossEntropyFn(torch.autograd.Function):
         hf = h.detach().float()
         w_is_bf16 = (w.dtype == torch.bfloat16)
 
+        valid = targets >= 0
+        if not bool(valid.any()):
+            ctx.empty = True
+            ctx.save_for_backward(h)
+            return h.sum() * 0.0
+        ctx.empty = False
+        safe_targets = targets.clamp(min=0)
+
         if weights is None:
-            wt = torch.ones((T,), dtype=torch.float32, device=dev)
+            wt = valid.to(torch.float32)
         else:
-            wt = weights.detach().float().reshape(T)
+            wt = torch.where(valid, weights.detach().float().reshape(T), torch.zeros((), dtype=torch.float32, device=dev))
         w_sum = wt.sum().clamp(min=1e-12)
 
         # Target logits computed directly via embedding gather: O(T * D), zero full-vocab matmul!
-        w_tgt = w.index_select(0, targets).float()
+        w_tgt = w.index_select(0, safe_targets).float()
         z_tgt = (hf * w_tgt).sum(dim=-1)
         if bias is not None:
-            z_tgt = z_tgt + bias.index_select(0, targets).float()
+            z_tgt = z_tgt + bias.index_select(0, safe_targets).float()
         if logit_scale != 1.0:
             z_tgt = z_tgt * logit_scale
         if softcap > 0.0:
@@ -78,7 +86,7 @@ class _CutCrossEntropyFn(torch.autograd.Function):
             per_tok = per_tok + z_loss_weight * (lse * lse)
         loss = (per_tok * wt).sum() / w_sum
 
-        ctx.save_for_backward(h, w, lse, targets, wt)
+        ctx.save_for_backward(h, w, lse, safe_targets, wt)
         ctx.has_bias = bias is not None
         if bias is not None:
             ctx.bias = bias
@@ -92,6 +100,9 @@ class _CutCrossEntropyFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        if getattr(ctx, "empty", False):
+            (h_only,) = ctx.saved_tensors
+            return torch.zeros_like(h_only), None, None, None, None, None, None, None, None, None
         h, w, lse, targets, wt = ctx.saved_tensors
         bias = ctx.bias if ctx.has_bias else None
         T, D = h.shape
@@ -182,6 +193,141 @@ def cut_cross_entropy(
     )
 
 
+class _CCESparseKLFn(torch.autograd.Function):
+    """Exact zero-spike online vocab-tiled forward KL(p_base || p_model) over top-K support + residual tail mass.
+
+    Runs BOTH forward and backward completely inside torch.no_grad() one tile at a time (peak ~0.5 MB vs +1.13 GB).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        w: torch.Tensor,
+        bias: torch.Tensor | None,
+        ref_top_idx: torch.Tensor,
+        ref_top_lp: torch.Tensor,
+        logit_scale: float,
+        softcap: float,
+        tile_size: int,
+    ) -> torch.Tensor:
+        T, D = h.shape
+        V = w.size(0)
+        if T == 0 or V == 0:
+            ctx.empty = True
+            ctx.save_for_backward(h)
+            return h.sum() * 0.0
+        ctx.empty = False
+        dev = h.device
+        hf = h.detach().float()
+        w_is_bf16 = (w.dtype == torch.bfloat16)
+        b_v = max(256, int(tile_size))
+        ls = float(logit_scale)
+        cap = float(softcap)
+
+        m = torch.full((T,), -float("inf"), dtype=torch.float32, device=dev)
+        s = torch.zeros((T,), dtype=torch.float32, device=dev)
+        for v0 in range(0, V, b_v):
+            v1 = min(V, v0 + b_v)
+            wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
+            lg = F.linear(hf.to(wt_c.dtype), wt_c).float()
+            if bias is not None:
+                lg = lg + bias[v0:v1].float()
+            if ls != 1.0:
+                lg = lg * ls
+            if cap > 0.0:
+                lg = torch.tanh(lg / cap) * cap
+            tile_m = lg.amax(dim=-1)
+            new_m = torch.maximum(m, tile_m)
+            s = s * torch.exp(m - new_m) + torch.exp(lg - new_m.unsqueeze(-1)).sum(dim=-1)
+            m = new_m
+        lse = m + torch.log(s.clamp(min=1e-30))
+
+        ref_idx = ref_top_idx[:T].to(device=dev, dtype=torch.long)
+        ref_lp = ref_top_lp[:T].to(device=dev, dtype=torch.float32)
+        K = ref_idx.size(1)
+        w_sel = w.index_select(0, ref_idx.reshape(-1)).float().reshape(T, K, -1)
+        cur_z = torch.einsum("td,tkd->tk", hf, w_sel)
+        if bias is not None:
+            cur_z = cur_z + bias.index_select(0, ref_idx.reshape(-1)).float().reshape(T, K)
+        if ls != 1.0:
+            cur_z = cur_z * ls
+        if cap > 0.0:
+            cur_z = torch.tanh(cur_z / cap) * cap
+
+        cur_at_ref = cur_z - lse.unsqueeze(-1)
+        r_p = torch.exp(ref_lp).clamp(min=0.0)
+        kl_top = (r_p * (ref_lp - cur_at_ref)).sum(dim=-1)
+        r_rest = (1.0 - r_p.sum(dim=-1)).clamp(min=1e-12)
+        c_rest = (1.0 - torch.exp(cur_at_ref).sum(dim=-1)).clamp(min=1e-12)
+        kl_tail = r_rest * (torch.log(r_rest) - torch.log(c_rest))
+        loss = ((kl_top + kl_tail).sum() / float(max(1, T))).clamp(min=0.0)
+
+        ctx.save_for_backward(h, w, lse, ref_idx, r_p, r_rest, c_rest)
+        ctx.has_bias = bias is not None
+        if bias is not None:
+            ctx.bias = bias
+        ctx.logit_scale = ls
+        ctx.softcap = cap
+        ctx.tile_size = b_v
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if getattr(ctx, "empty", False):
+            (h_only,) = ctx.saved_tensors
+            return torch.zeros_like(h_only), None, None, None, None, None, None, None
+        h, w, lse, ref_idx, r_p, r_rest, c_rest = ctx.saved_tensors
+        bias = ctx.bias if ctx.has_bias else None
+        T, D = h.shape
+        V = w.size(0)
+        dev = h.device
+        hf = h.detach().float()
+        w_is_bf16 = (w.dtype == torch.bfloat16)
+        b_v = ctx.tile_size
+        ls = ctx.logit_scale
+        cap = ctx.softcap
+        scale_out = float(grad_out.detach().item()) / float(max(1, T))
+
+        # Exact closed-form gradient:
+        #   v not in S: q_v * (1 - r_rest / q_rest)
+        #   v in S:     q_v - r_p(v) = q_v * (1 - r_rest / q_rest) + (q_v * (r_rest / q_rest) - r_p(v))
+        tail_ratio = r_rest / c_rest.clamp(min=1e-12)          # [T]
+        base_coeff = (1.0 - tail_ratio).unsqueeze(-1)          # [T, 1]
+        grad_h = torch.zeros((T, D), dtype=torch.float32, device=dev)
+
+        for v0 in range(0, V, b_v):
+            v1 = min(V, v0 + b_v)
+            wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
+            u = F.linear(hf.to(wt_c.dtype), wt_c).float()
+            if bias is not None:
+                u = u + bias[v0:v1].float()
+            if ls != 1.0:
+                u = u * ls
+            z = torch.tanh(u / cap) * cap if cap > 0.0 else u
+            q_tile = torch.exp(z - lse.unsqueeze(-1))
+            g_z = q_tile * base_coeff
+
+            in_tile = (ref_idx >= v0) & (ref_idx < v1)
+            if bool(in_tile.any()):
+                rows_i, k_i = torch.nonzero(in_tile, as_tuple=True)
+                cols_i = ref_idx[rows_i, k_i] - v0
+                q_sel = q_tile[rows_i, cols_i]
+                corr = q_sel * tail_ratio[rows_i] - r_p[rows_i, k_i]
+                g_z[rows_i, cols_i] = g_z[rows_i, cols_i] + corr
+
+            if cap > 0.0:
+                g_z = g_z * (1.0 - (z / cap).square())
+            if ls != 1.0:
+                g_z = g_z * ls
+            g_u = g_z * scale_out
+            if float(g_u.abs().max().item()) < 1e-10:
+                continue
+            grad_h.addmm_(g_u, wt_c.float())
+
+        return grad_h.to(h.dtype), None, None, None, None, None, None, None
+
+
 def cce_sparse_kl_loss(
     h: torch.Tensor,
     w: torch.Tensor,
@@ -194,63 +340,7 @@ def cce_sparse_kl_loss(
     tile_size: int = 4096,
 ) -> torch.Tensor:
     """Memory-bounded exact forward KL(p_base || p_model) over top-K support + residual tail mass."""
-    T = h.size(0)
-    V = w.size(0)
-    dev = h.device
-    w_is_bf16 = (w.dtype == torch.bfloat16)
-    b_v = max(256, int(tile_size))
-    ls = float(logit_scale)
-    cap = float(softcap)
-
-    # Exact LSE via chunked projection without retaining [T, V] tensor
-    lse_parts = []
-    # For small T we keep autograd cleanly across online-style tile sum of exp
-    row_max = torch.full((T,), -float("inf"), dtype=torch.float32, device=dev)
-    with torch.no_grad():
-        hf = h.detach().float()
-        for v0 in range(0, V, b_v):
-            v1 = min(V, v0 + b_v)
-            wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
-            lg = F.linear(hf.to(wt_c.dtype), wt_c).float()
-            if bias is not None:
-                lg = lg + bias[v0:v1].float()
-            if ls != 1.0:
-                lg = lg * ls
-            if cap > 0.0:
-                lg = torch.tanh(lg / cap) * cap
-            row_max = torch.maximum(row_max, lg.amax(dim=-1))
-
-    exp_sum = h.new_zeros((T,), dtype=torch.float32)
-    for v0 in range(0, V, b_v):
-        v1 = min(V, v0 + b_v)
-        wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
-        lg = F.linear(h.float(), wt_c) if (w_is_bf16 and dev.type == "cpu") else F.linear(h.to(wt_c.dtype), wt_c).float()
-        if bias is not None:
-            lg = lg + bias[v0:v1].float()
-        if ls != 1.0:
-            lg = lg * ls
-        if cap > 0.0:
-            lg = torch.tanh(lg / cap) * cap
-        exp_sum = exp_sum + torch.exp(lg - row_max.unsqueeze(-1)).sum(dim=-1)
-    lse = row_max + torch.log(exp_sum.clamp(min=1e-30))
-
-    # Gather ONLY the top-K ref logits directly (zero full-vocab gather!)
-    ref_idx = ref_top_idx[:T].to(dev)
-    ref_lp = ref_top_lp[:T].to(dev).float()
-    K = ref_idx.size(1)
-    w_sel = w.index_select(0, ref_idx.reshape(-1)).float().reshape(T, K, -1)
-    cur_z = torch.einsum("td,tkd->tk", h.float(), w_sel)
-    if bias is not None:
-        cur_z = cur_z + bias.index_select(0, ref_idx.reshape(-1)).float().reshape(T, K)
-    if ls != 1.0:
-        cur_z = cur_z * ls
-    if cap > 0.0:
-        cur_z = torch.tanh(cur_z / cap) * cap
-
-    cur_at_ref = cur_z - lse.unsqueeze(-1)
-    r_p = torch.exp(ref_lp).clamp(min=0.0)
-    kl_top = (r_p * (ref_lp - cur_at_ref)).sum(dim=-1)
-    r_rest = (1.0 - r_p.sum(dim=-1)).clamp(min=1e-12)
-    c_rest = (1.0 - torch.exp(cur_at_ref).sum(dim=-1)).clamp(min=1e-12)
-    kl_tail = r_rest * (torch.log(r_rest) - torch.log(c_rest))
-    return ((kl_top + kl_tail).sum() / float(max(1, T))).clamp(min=0.0)
+    return _CCESparseKLFn.apply(
+        h, w, bias, ref_top_idx, ref_top_lp,
+        float(logit_scale), float(softcap), int(tile_size),
+    )

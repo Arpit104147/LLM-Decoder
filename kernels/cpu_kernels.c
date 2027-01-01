@@ -122,10 +122,19 @@ static q8_act_blk *alloc_q8_acts(const float *X, int M, int K, int n_threads) {
         q8_act_blk *orow = Xq + (size_t)m * nb;
         for (int b = 0; b < nb; ++b) {
             const float *xb = xrow + b * 32;
+            int non_finite = 0;
             float amax = 0.0f;
             for (int i = 0; i < 32; ++i) {
-                float v = fabsf(xb[i]);
+                float xval = xb[i];
+                if (!isfinite(xval)) { non_finite = 1; break; }
+                float v = fabsf(xval);
                 if (v > amax) amax = v;
+            }
+            if (non_finite) {
+                orow[b].d = NAN;
+                orow[b].sum_q = 0;
+                memset(orow[b].qs, 0, 32);
+                continue;
             }
             float d = amax / 127.0f;
             float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
@@ -162,10 +171,50 @@ void q4_0_gemm_fwd(const float *X, const uint8_t *W_q4, float *Y, int M, int N, 
     #pragma omp parallel for num_threads(n_threads) schedule(guided, 4)
     for (int n = 0; n < N; ++n) {
         const uint8_t *wrow = W_q4 + (size_t)n * row_bytes;
-        for (int m = 0; m < M; ++m) {
+        int m0 = 0;
+        for (; m0 + 3 < M; m0 += 4) {
+            const q8_act_blk *x0 = Xq + (size_t)(m0 + 0) * nb;
+            const q8_act_blk *x1 = Xq + (size_t)(m0 + 1) * nb;
+            const q8_act_blk *x2 = Xq + (size_t)(m0 + 2) * nb;
+            const q8_act_blk *x3 = Xq + (size_t)(m0 + 3) * nb;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t *blk = wrow + (size_t)b * 18;
+                uint16_t dh;
+                memcpy(&dh, blk, 2);
+                float dw = fp16_to_fp32(dh);
+                __m256i wu = unpack_q4_32(blk + 2);
+                if (isnan(x0[b].d)) a0 = NAN;
+                else if (!isnan(a0)) {
+                    int32_t d0 = dot_u8_i8_32(wu, _mm256_loadu_si256((const __m256i *)x0[b].qs)) - 8 * x0[b].sum_q;
+                    a0 += (dw * x0[b].d) * (float)d0;
+                }
+                if (isnan(x1[b].d)) a1 = NAN;
+                else if (!isnan(a1)) {
+                    int32_t d1 = dot_u8_i8_32(wu, _mm256_loadu_si256((const __m256i *)x1[b].qs)) - 8 * x1[b].sum_q;
+                    a1 += (dw * x1[b].d) * (float)d1;
+                }
+                if (isnan(x2[b].d)) a2 = NAN;
+                else if (!isnan(a2)) {
+                    int32_t d2 = dot_u8_i8_32(wu, _mm256_loadu_si256((const __m256i *)x2[b].qs)) - 8 * x2[b].sum_q;
+                    a2 += (dw * x2[b].d) * (float)d2;
+                }
+                if (isnan(x3[b].d)) a3 = NAN;
+                else if (!isnan(a3)) {
+                    int32_t d3 = dot_u8_i8_32(wu, _mm256_loadu_si256((const __m256i *)x3[b].qs)) - 8 * x3[b].sum_q;
+                    a3 += (dw * x3[b].d) * (float)d3;
+                }
+            }
+            Y[(size_t)(m0 + 0) * N + n] = a0;
+            Y[(size_t)(m0 + 1) * N + n] = a1;
+            Y[(size_t)(m0 + 2) * N + n] = a2;
+            Y[(size_t)(m0 + 3) * N + n] = a3;
+        }
+        for (int m = m0; m < M; ++m) {
             const q8_act_blk *xm = Xq + (size_t)m * nb;
             float acc = 0.0f;
             for (int b = 0; b < nb; ++b) {
+                if (isnan(xm[b].d)) { acc = NAN; break; }
                 const uint8_t *blk = wrow + (size_t)b * 18;
                 uint16_t dh;
                 memcpy(&dh, blk, 2);
@@ -220,6 +269,7 @@ void q8_0_gemm_fwd(const float *X, const uint8_t *W_q8, float *Y, int M, int N, 
             const q8_act_blk *xm = Xq + (size_t)m * nb;
             float acc = 0.0f;
             for (int b = 0; b < nb; ++b) {
+                if (isnan(xm[b].d)) { acc = NAN; break; }
                 const uint8_t *blk = wrow + (size_t)b * 34;
                 uint16_t dh;
                 memcpy(&dh, blk, 2);
@@ -297,11 +347,12 @@ void q4_k_gemm_fwd(const float *X, const uint8_t *W_q4k, float *Y, int M, int N,
                 unpack_q4k_scales(blk + 4, sc, mn);
                 const uint8_t *qs = blk + 16;
                 for (int c = 0; c < 4; ++c) {
+                    const q8_act_blk *x0 = &xm[sb * 8 + c * 2];
+                    const q8_act_blk *x1 = &xm[sb * 8 + c * 2 + 1];
+                    if (isnan(x0->d) || isnan(x1->d)) { acc = NAN; sb = nsb; break; }
                     __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
                     __m256i q_lo = _mm256_and_si256(raw, low_mask);
                     __m256i q_hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), low_mask);
-                    const q8_act_blk *x0 = &xm[sb * 8 + c * 2];
-                    const q8_act_blk *x1 = &xm[sb * 8 + c * 2 + 1];
                     int32_t dot0 = dot_u8_i8_32(q_lo, _mm256_loadu_si256((const __m256i *)x0->qs));
                     int32_t dot1 = dot_u8_i8_32(q_hi, _mm256_loadu_si256((const __m256i *)x1->qs));
                     acc += x0->d * (d * (float)sc[c * 2]     * (float)dot0 - dmin * (float)mn[c * 2]     * (float)x0->sum_q);
@@ -351,88 +402,186 @@ void q4_k_gemm_bwd_x(const float *G, const uint8_t *W_q4k, float *dX, int M, int
 
 /* ================================================================ Q6_K (super-block 256, 210 B) */
 
+static inline float hsum_ps_avx2(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x1));
+    return _mm_cvtss_f32(s);
+}
+
+static inline void unpack_q6_k_sb(const uint8_t *blk, float *w256) {
+    const uint8_t *ql = blk;
+    const uint8_t *qh = blk + 128;
+    const int8_t *sc = (const int8_t *)(blk + 192);
+    uint16_t dh;
+    memcpy(&dh, blk + 208, 2);
+    const float d = fp16_to_fp32(dh);
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t *ql0 = ql + half * 64;
+        const uint8_t *qh0 = qh + half * 32;
+        const int8_t *sc0 = sc + half * 8;
+        float *w0 = w256 + half * 128;
+        for (int l = 0; l < 32; ++l) {
+            int is = l >> 4;
+            float ds0 = d * (float)sc0[is + 0];
+            float ds2 = d * (float)sc0[is + 2];
+            float ds4 = d * (float)sc0[is + 4];
+            float ds6 = d * (float)sc0[is + 6];
+            int q1 = (int)((ql0[l]      & 0x0Fu) | (((qh0[l] >> 0) & 3u) << 4)) - 32;
+            int q2 = (int)((ql0[l + 32] & 0x0Fu) | (((qh0[l] >> 2) & 3u) << 4)) - 32;
+            int q3 = (int)((ql0[l]      >> 4)    | (((qh0[l] >> 4) & 3u) << 4)) - 32;
+            int q4 = (int)((ql0[l + 32] >> 4)    | (((qh0[l] >> 6) & 3u) << 4)) - 32;
+            w0[l]      = ds0 * (float)q1;
+            w0[l + 32] = ds2 * (float)q2;
+            w0[l + 64] = ds4 * (float)q3;
+            w0[l + 96] = ds6 * (float)q4;
+        }
+    }
+}
+
 void q6_k_gemm_fwd(const float *X, const uint8_t *W_q6k, float *Y, int M, int N, int K, int n_threads) {
     const int nsb = K / 256;
     const size_t row_bytes = (size_t)nsb * 210;
-    #pragma omp parallel for num_threads(n_threads) schedule(guided, 4)
-    for (int n = 0; n < N; ++n) {
-        const uint8_t *wrow = W_q6k + (size_t)n * row_bytes;
-        for (int m = 0; m < M; ++m) {
-            const float *xm = X + (size_t)m * K;
-            float acc = 0.0f;
+    if (M <= 0 || N <= 0) return;
+
+    #pragma omp parallel num_threads(n_threads)
+    {
+        float y_stack[256];
+        float *y_n = (M <= 256) ? y_stack : (float *)malloc((size_t)M * sizeof(float));
+        float w256[256] __attribute__((aligned(32)));
+        #pragma omp for schedule(guided, 16)
+        for (int n = 0; n < N; ++n) {
+            if (!y_n) continue;
+            for (int m = 0; m < M; ++m) y_n[m] = 0.0f;
+            const uint8_t *wrow = W_q6k + (size_t)n * row_bytes;
             for (int sb = 0; sb < nsb; ++sb) {
-                const uint8_t *blk = wrow + (size_t)sb * 210;
-                const uint8_t *ql = blk;
-                const uint8_t *qh = blk + 128;
-                const int8_t *sc = (const int8_t *)(blk + 192);
-                uint16_t dh;
-                memcpy(&dh, blk + 208, 2);
-                float d = fp16_to_fp32(dh);
-                float sb_acc = 0.0f;
-                for (int half = 0; half < 2; ++half) {
-                    const uint8_t *ql0 = ql + half * 64;
-                    const uint8_t *qh0 = qh + half * 32;
-                    const int8_t *sc0 = sc + half * 8;
-                    const float *x0 = xm + sb * 256 + half * 128;
-                    for (int l = 0; l < 32; ++l) {
-                        int is = l >> 4;
-                        int q1 = (int)((ql0[l] & 0x0Fu) | (((qh0[l] >> 0) & 3u) << 4)) - 32;
-                        int q2 = (int)((ql0[l + 32] & 0x0Fu) | (((qh0[l] >> 2) & 3u) << 4)) - 32;
-                        int q3 = (int)((ql0[l] >> 4) | (((qh0[l] >> 4) & 3u) << 4)) - 32;
-                        int q4 = (int)((ql0[l + 32] >> 4) | (((qh0[l] >> 6) & 3u) << 4)) - 32;
-                        sb_acc += (float)(sc0[is + 0] * q1) * x0[l]
-                                + (float)(sc0[is + 2] * q2) * x0[l + 32]
-                                + (float)(sc0[is + 4] * q3) * x0[l + 64]
-                                + (float)(sc0[is + 6] * q4) * x0[l + 96];
+                unpack_q6_k_sb(wrow + (size_t)sb * 210, w256);
+                int off = sb * 256;
+                int m0 = 0;
+                for (; m0 + 3 < M; m0 += 4) {
+                    const float *x0 = X + (size_t)(m0 + 0) * K + off;
+                    const float *x1 = X + (size_t)(m0 + 1) * K + off;
+                    const float *x2 = X + (size_t)(m0 + 2) * K + off;
+                    const float *x3 = X + (size_t)(m0 + 3) * K + off;
+                    __m256 a0 = _mm256_setzero_ps();
+                    __m256 a1 = _mm256_setzero_ps();
+                    __m256 a2 = _mm256_setzero_ps();
+                    __m256 a3 = _mm256_setzero_ps();
+                    for (int k = 0; k < 256; k += 8) {
+                        __m256 vw = _mm256_load_ps(w256 + k);
+                        a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x0 + k), a0);
+                        a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x1 + k), a1);
+                        a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x2 + k), a2);
+                        a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x3 + k), a3);
                     }
+                    y_n[m0 + 0] += hsum_ps_avx2(a0);
+                    y_n[m0 + 1] += hsum_ps_avx2(a1);
+                    y_n[m0 + 2] += hsum_ps_avx2(a2);
+                    y_n[m0 + 3] += hsum_ps_avx2(a3);
                 }
-                acc += d * sb_acc;
+                for (int m = m0; m < M; ++m) {
+                    const float *xm = X + (size_t)m * K + off;
+                    __m256 a = _mm256_setzero_ps();
+                    for (int k = 0; k < 256; k += 8) {
+                        a = _mm256_fmadd_ps(_mm256_load_ps(w256 + k), _mm256_loadu_ps(xm + k), a);
+                    }
+                    y_n[m] += hsum_ps_avx2(a);
+                }
             }
-            Y[(size_t)m * N + n] = acc;
+            for (int m = 0; m < M; ++m) {
+                Y[(size_t)m * N + n] = y_n[m];
+            }
         }
+        if (M > 256 && y_n) free(y_n);
     }
 }
 
 void q6_k_gemm_bwd_x(const float *G, const uint8_t *W_q6k, float *dX, int M, int N, int K, int n_threads) {
     const int nsb = K / 256;
     const size_t row_bytes = (size_t)nsb * 210;
-    #pragma omp parallel for num_threads(n_threads) schedule(guided, 1)
-    for (int m = 0; m < M; ++m) {
-        float *dx_row = dX + (size_t)m * K;
-        memset(dx_row, 0, (size_t)K * sizeof(float));
-        const float *g_row = G + (size_t)m * N;
+    if (M <= 0 || N <= 0) return;
+
+    const int n_tiles = (M + 3) / 4;
+    if (n_tiles >= 2) {
+        #pragma omp parallel num_threads(n_threads)
+        {
+            float w256[256] __attribute__((aligned(32)));
+            #pragma omp for schedule(guided, 1)
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                int m0 = ti * 4;
+                int mc = (m0 + 4 <= M) ? 4 : (M - m0);
+                for (int r = 0; r < mc; ++r) {
+                    memset(dX + (size_t)(m0 + r) * K, 0, (size_t)K * sizeof(float));
+                }
+                for (int n = 0; n < N; ++n) {
+                    float gs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    int any_nz = 0;
+                    for (int r = 0; r < mc; ++r) {
+                        gs[r] = G[(size_t)(m0 + r) * N + n];
+                        if (gs[r] != 0.0f) any_nz = 1;
+                    }
+                    if (!any_nz) continue;
+                    const uint8_t *wrow = W_q6k + (size_t)n * row_bytes;
+                    for (int sb = 0; sb < nsb; ++sb) {
+                        unpack_q6_k_sb(wrow + (size_t)sb * 210, w256);
+                        int off = sb * 256;
+                        for (int r = 0; r < mc; ++r) {
+                            if (gs[r] == 0.0f) continue;
+                            __m256 vg = _mm256_set1_ps(gs[r]);
+                            float *dx_r = dX + (size_t)(m0 + r) * K + off;
+                            for (int k = 0; k < 256; k += 8) {
+                                _mm256_storeu_ps(dx_r + k, _mm256_fmadd_ps(vg, _mm256_load_ps(w256 + k), _mm256_loadu_ps(dx_r + k)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Small M (1..4): parallelize across N chunks with per-thread dX reduction so every super-block is unpacked once */
+    memset(dX, 0, (size_t)M * K * sizeof(float));
+    int eff_nt = (n_threads < 1) ? 1 : n_threads;
+    size_t sz = (size_t)M * K;
+    float *tls_all = (float *)calloc((size_t)eff_nt * sz, sizeof(float));
+    if (!tls_all) return;
+    #pragma omp parallel num_threads(eff_nt)
+    {
+        int tid = omp_get_thread_num();
+        float *dx_loc = tls_all + (size_t)tid * sz;
+        float w256[256] __attribute__((aligned(32)));
+        #pragma omp for schedule(guided, 16)
         for (int n = 0; n < N; ++n) {
-            float gn = g_row[n];
-            if (gn == 0.0f) continue;
+            float gs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            int any_nz = 0;
+            for (int r = 0; r < M; ++r) {
+                gs[r] = G[(size_t)r * N + n];
+                if (gs[r] != 0.0f) any_nz = 1;
+            }
+            if (!any_nz) continue;
             const uint8_t *wrow = W_q6k + (size_t)n * row_bytes;
             for (int sb = 0; sb < nsb; ++sb) {
-                const uint8_t *blk = wrow + (size_t)sb * 210;
-                const uint8_t *ql = blk;
-                const uint8_t *qh = blk + 128;
-                const int8_t *sc = (const int8_t *)(blk + 192);
-                uint16_t dh;
-                memcpy(&dh, blk + 208, 2);
-                float d = gn * fp16_to_fp32(dh);
-                for (int half = 0; half < 2; ++half) {
-                    const uint8_t *ql0 = ql + half * 64;
-                    const uint8_t *qh0 = qh + half * 32;
-                    const int8_t *sc0 = sc + half * 8;
-                    float *dx0 = dx_row + sb * 256 + half * 128;
-                    for (int l = 0; l < 32; ++l) {
-                        int is = l >> 4;
-                        int q1 = (int)((ql0[l] & 0x0Fu) | (((qh0[l] >> 0) & 3u) << 4)) - 32;
-                        int q2 = (int)((ql0[l + 32] & 0x0Fu) | (((qh0[l] >> 2) & 3u) << 4)) - 32;
-                        int q3 = (int)((ql0[l] >> 4) | (((qh0[l] >> 4) & 3u) << 4)) - 32;
-                        int q4 = (int)((ql0[l + 32] >> 4) | (((qh0[l] >> 6) & 3u) << 4)) - 32;
-                        dx0[l]      += (d * (float)sc0[is + 0]) * (float)q1;
-                        dx0[l + 32] += (d * (float)sc0[is + 2]) * (float)q2;
-                        dx0[l + 64] += (d * (float)sc0[is + 4]) * (float)q3;
-                        dx0[l + 96] += (d * (float)sc0[is + 6]) * (float)q4;
+                unpack_q6_k_sb(wrow + (size_t)sb * 210, w256);
+                int off = sb * 256;
+                for (int r = 0; r < M; ++r) {
+                    if (gs[r] == 0.0f) continue;
+                    __m256 vg = _mm256_set1_ps(gs[r]);
+                    float *dx_r = dx_loc + (size_t)r * K + off;
+                    for (int k = 0; k < 256; k += 8) {
+                        _mm256_storeu_ps(dx_r + k, _mm256_fmadd_ps(vg, _mm256_load_ps(w256 + k), _mm256_loadu_ps(dx_r + k)));
                     }
                 }
             }
         }
     }
+    for (int t = 0; t < eff_nt; ++t) {
+        const float *loc = tls_all + (size_t)t * sz;
+        for (size_t i = 0; i < sz; ++i) dX[i] += loc[i];
+    }
+    free(tls_all);
 }
 
 int llmd_has_avx_vnni(void) {

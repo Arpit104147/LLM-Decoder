@@ -664,7 +664,7 @@ def film_values(path, text, log=lambda m: None, cancel=None):
     started = time.time()
     tc.unload()
     log("Opening the model (weights are read as each layer needs them)…")
-    model, tok, _meta = tc.load_file(m["path"], lowmem_budget=int(0.4 * (core.total_ram() or 8e9)))
+    model, tok, _meta = tc.load_file(m["path"], lowmem_budget=min(2 * 1024 ** 3, max(128 * 1024 ** 2, int(0.20 * core.effective_ram_budget_bytes()))))
     ids, tokens, gram = _film_input(m, text, tok)
     if not ids:
         raise ValueError("Type some text first")

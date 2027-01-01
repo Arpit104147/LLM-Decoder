@@ -1,0 +1,1913 @@
+{
+  "started_at": "2027-01-02T00:05:28+0530",
+  "rss_start_mb": 235.33,
+  "main_file": {
+    "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+    "size_bytes": 14439363264,
+    "size_gb": 14.439,
+    "size_gib": 13.448,
+    "mmap_open_s": 10.351,
+    "rss_after_open_mb": 1039.7,
+    "n_tensors": 658,
+    "n_fields": 50
+  },
+  "main_metadata": {
+    "GGUF.version": 3,
+    "GGUF.tensor_count": 658,
+    "GGUF.kv_count": 47,
+    "general.architecture": "gemma4",
+    "general.type": "model",
+    "general.sampling.top_k": 64,
+    "general.sampling.top_p": 0.949999988079071,
+    "general.sampling.temp": 1.0,
+    "general.name": "Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized",
+    "general.finetune": "it-qat-unquantized",
+    "general.basename": "google_gemma-4",
+    "general.size_label": "26B-A4B",
+    "gemma4.block_count": 30,
+    "gemma4.context_length": 262144,
+    "gemma4.embedding_length": 2816,
+    "gemma4.feed_forward_length": 2112,
+    "gemma4.attention.head_count": 16,
+    "gemma4.attention.head_count_kv": "<list len=30 sample=[8, 8, 8, 8, 8] ... [8, 8, 2]>",
+    "gemma4.rope.freq_base": 1000000.0,
+    "gemma4.rope.freq_base_swa": 10000.0,
+    "gemma4.attention.layer_norm_rms_epsilon": 9.999999974752427e-07,
+    "gemma4.expert_count": 128,
+    "gemma4.expert_used_count": 8,
+    "gemma4.attention.key_length": 512,
+    "gemma4.attention.value_length": 512,
+    "gemma4.final_logit_softcapping": 30.0,
+    "gemma4.attention.sliding_window": 1024,
+    "gemma4.attention.shared_kv_layers": 0,
+    "gemma4.embedding_length_per_layer_input": 0,
+    "gemma4.attention.sliding_window_pattern": "<list len=30 sample=[True, True, True, True, True] ... [True, True, False]>",
+    "gemma4.attention.key_length_swa": 256,
+    "gemma4.attention.value_length_swa": 256,
+    "gemma4.expert_feed_forward_length": 704,
+    "gemma4.rope.dimension_count": 512,
+    "gemma4.rope.dimension_count_swa": 256,
+    "tokenizer.ggml.model": "gemma4",
+    "tokenizer.ggml.tokens": "<len=262144>",
+    "tokenizer.ggml.scores": "<len=262144>",
+    "tokenizer.ggml.token_type": "<len=262144>",
+    "tokenizer.ggml.merges": "<len=514906>",
+    "tokenizer.ggml.bos_token_id": 2,
+    "tokenizer.ggml.eos_token_id": 1,
+    "tokenizer.ggml.unknown_token_id": 3,
+    "tokenizer.ggml.padding_token_id": 0,
+    "tokenizer.ggml.mask_token_id": 4,
+    "tokenizer.chat_template": "{#\n  Template: Google Gemma 4 Canonical Chat Template\n  Author: Google Gemma Engineering Team\n  Published: 2026-07-09\n  Context: Fixed tool-calling loops, turn closures, and thinking content-ordering.\n#}\n{%- macro format_parameters(properti... <len=18680>",
+    "tokenizer.ggml.add_space_prefix": false,
+    "tokenizer.ggml.add_bos_token": true,
+    "general.quantization_version": 2,
+    "general.file_type": 2
+  },
+  "quant_breakdown": {
+    "F32": {
+      "count": 392,
+      "mb": 46.06
+    },
+    "Q4_0": {
+      "count": 265,
+      "mb": 13771.93
+    },
+    "Q6_K": {
+      "count": 1,
+      "mb": 605.55
+    }
+  },
+  "ndim_breakdown": {
+    "1": 362,
+    "2": 236,
+    "3": 60
+  },
+  "total_params_b": 25.2331,
+  "non_layer_tensors": [
+    {
+      "name": "output_norm.weight",
+      "shape": [
+        2816
+      ],
+      "quant": "F32",
+      "mb": 0.01
+    },
+    {
+      "name": "rope_freqs.weight",
+      "shape": [
+        256
+      ],
+      "quant": "F32",
+      "mb": 0.0
+    },
+    {
+      "name": "token_embd.weight",
+      "shape": [
+        262144,
+        2816
+      ],
+      "quant": "Q6_K",
+      "mb": 605.55
+    }
+  ],
+  "unaligned_tensors": [],
+  "layer_count": 30,
+  "all_layer_suffixes": [
+    "attn_k.weight",
+    "attn_k_norm.weight",
+    "attn_norm.weight",
+    "attn_output.weight",
+    "attn_q.weight",
+    "attn_q_norm.weight",
+    "attn_v.weight",
+    "ffn_down.weight",
+    "ffn_down_exps.scale",
+    "ffn_down_exps.weight",
+    "ffn_gate.weight",
+    "ffn_gate_inp.scale",
+    "ffn_gate_inp.weight",
+    "ffn_gate_up_exps.weight",
+    "ffn_norm.weight",
+    "ffn_up.weight",
+    "layer_output_scale.weight",
+    "post_attention_norm.weight",
+    "post_ffw_norm.weight",
+    "post_ffw_norm_1.weight",
+    "post_ffw_norm_2.weight",
+    "pre_ffw_norm_2.weight"
+  ],
+  "layer_signature_groups": [
+    {
+      "layers": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        14,
+        15,
+        16,
+        18,
+        19,
+        20,
+        21,
+        22,
+        24,
+        25,
+        26,
+        27,
+        28
+      ],
+      "n_suffixes": 22,
+      "missing_vs_all": []
+    },
+    {
+      "layers": [
+        5,
+        11,
+        17,
+        23,
+        29
+      ],
+      "n_suffixes": 21,
+      "missing_vs_all": [
+        "attn_v.weight"
+      ]
+    }
+  ],
+  "sample_layer_shapes": {
+    "0": {
+      "attn_k.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          4096
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q.weight": {
+        "shape": [
+          4096,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_v.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    },
+    "4": {
+      "attn_k.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          4096
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q.weight": {
+        "shape": [
+          4096,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_v.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    },
+    "5": {
+      "attn_k.weight": {
+        "shape": [
+          1024,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 1.62
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          512
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          8192
+        ],
+        "quant": "Q4_0",
+        "mb": 12.98
+      },
+      "attn_q.weight": {
+        "shape": [
+          8192,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 12.98
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          512
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    },
+    "15": {
+      "attn_k.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          4096
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q.weight": {
+        "shape": [
+          4096,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_v.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    },
+    "27": {
+      "attn_k.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          4096
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q.weight": {
+        "shape": [
+          4096,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 6.49
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          256
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_v.weight": {
+        "shape": [
+          2048,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.24
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    },
+    "29": {
+      "attn_k.weight": {
+        "shape": [
+          1024,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 1.62
+      },
+      "attn_k_norm.weight": {
+        "shape": [
+          512
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "attn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "attn_output.weight": {
+        "shape": [
+          2816,
+          8192
+        ],
+        "quant": "Q4_0",
+        "mb": 12.98
+      },
+      "attn_q.weight": {
+        "shape": [
+          8192,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 12.98
+      },
+      "attn_q_norm.weight": {
+        "shape": [
+          512
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down.weight": {
+        "shape": [
+          2816,
+          2112
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_down_exps.scale": {
+        "shape": [
+          128
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "ffn_down_exps.weight": {
+        "shape": [
+          128,
+          2816,
+          704
+        ],
+        "quant": "Q4_0",
+        "mb": 142.74
+      },
+      "ffn_gate.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "ffn_gate_inp.scale": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_gate_inp.weight": {
+        "shape": [
+          128,
+          2816
+        ],
+        "quant": "F32",
+        "mb": 1.44
+      },
+      "ffn_gate_up_exps.weight": {
+        "shape": [
+          128,
+          1408,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 285.47
+      },
+      "ffn_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "ffn_up.weight": {
+        "shape": [
+          2112,
+          2816
+        ],
+        "quant": "Q4_0",
+        "mb": 3.35
+      },
+      "layer_output_scale.weight": {
+        "shape": [
+          1
+        ],
+        "quant": "F32",
+        "mb": 0.0
+      },
+      "post_attention_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_1.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "post_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      },
+      "pre_ffw_norm_2.weight": {
+        "shape": [
+          2816
+        ],
+        "quant": "F32",
+        "mb": 0.01
+      }
+    }
+  },
+  "moe_expert_tensors_count": 90,
+  "moe_expert_tensors_sample": [
+    {
+      "name": "blk.0.ffn_down_exps.scale",
+      "shape": [
+        128
+      ],
+      "quant": "F32",
+      "mb": 0.0
+    },
+    {
+      "name": "blk.0.ffn_down_exps.weight",
+      "shape": [
+        128,
+        2816,
+        704
+      ],
+      "quant": "Q4_0",
+      "mb": 142.74
+    },
+    {
+      "name": "blk.0.ffn_gate_up_exps.weight",
+      "shape": [
+        128,
+        1408,
+        2816
+      ],
+      "quant": "Q4_0",
+      "mb": 285.47
+    },
+    {
+      "name": "blk.1.ffn_down_exps.scale",
+      "shape": [
+        128
+      ],
+      "quant": "F32",
+      "mb": 0.0
+    },
+    {
+      "name": "blk.1.ffn_down_exps.weight",
+      "shape": [
+        128,
+        2816,
+        704
+      ],
+      "quant": "Q4_0",
+      "mb": 142.74
+    },
+    {
+      "name": "blk.1.ffn_gate_up_exps.weight",
+      "shape": [
+        128,
+        1408,
+        2816
+      ],
+      "quant": "Q4_0",
+      "mb": 285.47
+    }
+  ],
+  "mmproj": {
+    "exists": true,
+    "size_gb": 1.195,
+    "n_tensors": 356,
+    "quants": {
+      "BF16": 190,
+      "F32": 166
+    },
+    "metadata": {
+      "GGUF.version": 3,
+      "GGUF.tensor_count": 356,
+      "GGUF.kv_count": 23,
+      "general.architecture": "clip",
+      "general.type": "mmproj",
+      "general.sampling.top_k": 64,
+      "general.sampling.top_p": 0.949999988079071,
+      "general.sampling.temp": 1.0,
+      "general.name": "Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized",
+      "general.finetune": "26b-it-qat-unquantized",
+      "general.basename": "google_gemma-4",
+      "general.size_label": "A4B",
+      "general.file_type": 32,
+      "clip.has_vision_encoder": true,
+      "clip.vision.projection_dim": 2816,
+      "clip.vision.image_size": 224,
+      "clip.vision.patch_size": 16,
+      "clip.vision.embedding_length": 1152,
+      "clip.vision.feed_forward_length": 4304,
+      "clip.vision.block_count": 27,
+      "clip.vision.attention.head_count": 16,
+      "clip.vision.image_mean": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "clip.vision.image_std": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "clip.vision.projector_type": "gemma4v",
+      "clip.vision.attention.layer_norm_epsilon": 9.999999974752427e-07,
+      "general.quantization_version": 2
+    }
+  },
+  "find_companions": [
+    "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/mmproj-gemma-4-26B-A4B-it-QAT-BF16.gguf"
+  ],
+  "arch_tier": "tier3",
+  "discover_2d": {
+    "all_count": 205,
+    "last5_count": 34,
+    "empty_count": 0,
+    "oob_count": 0,
+    "sample_first10": [
+      "blk.0.attn_k.weight",
+      "blk.0.attn_output.weight",
+      "blk.0.attn_q.weight",
+      "blk.0.attn_v.weight",
+      "blk.0.ffn_down.weight",
+      "blk.0.ffn_gate.weight",
+      "blk.0.ffn_up.weight",
+      "blk.1.attn_k.weight",
+      "blk.1.attn_output.weight",
+      "blk.1.attn_q.weight"
+    ],
+    "sample_last10": [
+      "blk.8.ffn_down.weight",
+      "blk.8.ffn_gate.weight",
+      "blk.8.ffn_up.weight",
+      "blk.9.attn_k.weight",
+      "blk.9.attn_output.weight",
+      "blk.9.attn_q.weight",
+      "blk.9.attn_v.weight",
+      "blk.9.ffn_down.weight",
+      "blk.9.ffn_gate.weight",
+      "blk.9.ffn_up.weight"
+    ]
+  },
+  "suspicious_discovered_2d": [],
+  "gguf_core_inspect": "no inspect_gguf fn",
+  "hardware_plans": {
+    "cpu_8gb": {
+      "engine": "basis_lozo_llama",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Architecture 'gemma4' uses Tier-3 universal zero-restart Basis-LoZO over llama-server.",
+      "hardware": {
+        "ram_gb": 8.0,
+        "cuda_gpus": 0,
+        "gpu_vram_gb": 0.0,
+        "has_avx_vnni": true,
+        "has_avx2": true
+      }
+    },
+    "cpu_32gb": {
+      "engine": "basis_lozo_llama",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Architecture 'gemma4' uses Tier-3 universal zero-restart Basis-LoZO over llama-server.",
+      "hardware": {
+        "ram_gb": 32.0,
+        "cuda_gpus": 0,
+        "gpu_vram_gb": 0.0,
+        "has_avx_vnni": true,
+        "has_avx2": true
+      }
+    },
+    "gpu_1x24gb": {
+      "engine": "basis_lozo_llama",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Architecture 'gemma4' uses Tier-3 universal zero-restart Basis-LoZO over llama-server.",
+      "hardware": {
+        "ram_gb": 64.0,
+        "cuda_gpus": 1,
+        "gpu_vram_gb": 24.0,
+        "has_avx_vnni": false,
+        "has_avx2": true
+      }
+    },
+    "gpu_1x48gb": {
+      "engine": "cuda_single_gpu",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Detected CUDA GPU (48 GB VRAM) \u2014 use BF16 FlashAttention + Cut Cross-Entropy.",
+      "hardware": {
+        "ram_gb": 128.0,
+        "cuda_gpus": 1,
+        "gpu_vram_gb": 48.0,
+        "has_avx_vnni": false,
+        "has_avx2": true
+      }
+    },
+    "gpu_8x80gb": {
+      "engine": "fsdp2_ddp_multigpu",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Detected 8 CUDA GPUs \u2014 use multi-GPU FSDP2/DDP + BF16 FlashAttention.",
+      "hardware": {
+        "ram_gb": 1024.0,
+        "cuda_gpus": 8,
+        "gpu_vram_gb": 80.0,
+        "has_avx_vnni": false,
+        "has_avx2": true
+      }
+    },
+    "real_host_small": {
+      "engine": "basis_lozo_llama",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": false,
+      "data_pipeline": "in_memory_mixture",
+      "reason": "Architecture 'gemma4' uses Tier-3 universal zero-restart Basis-LoZO over llama-server.",
+      "hardware": {
+        "cpu_count": 12,
+        "avail_ram_gb": 25.1,
+        "has_avx2": true,
+        "has_avx_vnni": true,
+        "has_native_cpu_kernels": true,
+        "cuda_gpus": 0,
+        "gpu_vram_gb": 0.0
+      }
+    },
+    "real_host_120gb": {
+      "engine": "basis_lozo_llama",
+      "arch": "gemma4",
+      "arch_tier": "tier3",
+      "params_b": 25.23,
+      "use_streaming_shard": true,
+      "data_pipeline": "streaming_dsir_packed",
+      "reason": "Architecture 'gemma4' uses Tier-3 universal zero-restart Basis-LoZO over llama-server.",
+      "hardware": {
+        "cpu_count": 12,
+        "avail_ram_gb": 25.1,
+        "has_avx2": true,
+        "has_avx_vnni": true,
+        "has_native_cpu_kernels": true,
+        "cuda_gpus": 0,
+        "gpu_vram_gb": 0.0
+      }
+    }
+  },
+  "codegen_pytorch_supported": {
+    "supported": false,
+    "reason": "Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now.",
+    "tier": 2
+  },
+  "trace_core_load_note": "Using lowmem_budget=512MB because lowmem_budget=None eagerly unpacks 25.23B -> ~101 GB FP32!",
+  "trace_core_load": {
+    "class": "Gemma4",
+    "n_layer": 30,
+    "D": 2816,
+    "n_vocab": null,
+    "eps": 1e-06,
+    "attn_scale": 1.0,
+    "hd": 512,
+    "hd_swa": 256,
+    "n_rot": 512,
+    "n_rot_swa": 256,
+    "kv_from_start": 30,
+    "dpl": 0,
+    "swa_l": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ],
+    "n_head_l": [
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16,
+      16
+    ],
+    "n_kv_l": [
+      8,
+      8,
+      8,
+      8,
+      8,
+      2,
+      8,
+      8,
+      8,
+      8,
+      8,
+      2,
+      8,
+      8,
+      8,
+      8,
+      8,
+      2,
+      8,
+      8,
+      8,
+      8,
+      8,
+      2,
+      8,
+      8,
+      8,
+      8,
+      8,
+      2
+    ],
+    "has_kv_l": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "kv_source_l": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29
+    ],
+    "is_moe_l": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "n_exp": null,
+    "n_used": null,
+    "moe_norm": true,
+    "rope_style": "neox",
+    "act": "gelu",
+    "emb_scale_sqrt": true,
+    "attribution_exact": false,
+    "freq_base": null,
+    "freq_base_swa": null,
+    "has_freq_factors": true,
+    "tok_class": "Gemma4Tokenizer",
+    "tok_vocab_len": 262144,
+    "tok_bos": 2,
+    "tok_eos": 1,
+    "tok_eot": null,
+    "rss_after_tc_load_mb": 7018.29
+  },
+  "kv_source_bugs": [],
+  "mixer_gaps": [
+    "L5: info no attn_v (K reused as V)",
+    "L11: info no attn_v (K reused as V)",
+    "L17: info no attn_v (K reused as V)",
+    "L23: info no attn_v (K reused as V)",
+    "L29: info no attn_v (K reused as V)"
+  ],
+  "layer_kinds": [
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "sliding attention",
+    "attention"
+  ],
+  "layer_output_scales": [
+    0.0986328125,
+    0.244140625,
+    0.197265625,
+    0.5234375,
+    0.68359375,
+    0.66015625,
+    0.6953125,
+    0.71484375,
+    0.74609375,
+    0.7421875,
+    0.73828125,
+    0.69140625,
+    0.734375,
+    0.72265625,
+    0.65234375,
+    0.5859375,
+    0.56640625,
+    0.62109375,
+    0.7578125,
+    0.62890625,
+    0.7734375,
+    0.7734375,
+    0.76953125,
+    0.765625,
+    0.81640625,
+    0.8125,
+    0.76171875,
+    0.74609375,
+    0.69140625,
+    0.193359375
+  ],
+  "rope_freq_factors": {
+    "shape": [
+      256
+    ],
+    "min": 1.0,
+    "max": 1.0000000150474662e+30,
+    "first8": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "last8": [
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30,
+      1.0000000150474662e+30
+    ]
+  },
+  "router_scale_stats_sample": [
+    {
+      "L": 0,
+      "shape": [
+        2816
+      ],
+      "min": 31.25,
+      "max": 31.25,
+      "mean": 31.25
+    },
+    {
+      "L": 1,
+      "shape": [
+        2816
+      ],
+      "min": 33.75,
+      "max": 33.75,
+      "mean": 33.75
+    },
+    {
+      "L": 2,
+      "shape": [
+        2816
+      ],
+      "min": 32.75,
+      "max": 32.75,
+      "mean": 32.75
+    },
+    {
+      "L": 3,
+      "shape": [
+        2816
+      ],
+      "min": 31.875,
+      "max": 31.875,
+      "mean": 31.875
+    },
+    {
+      "L": 28,
+      "shape": [
+        2816
+      ],
+      "min": 33.5,
+      "max": 33.5,
+      "mean": 33.5
+    },
+    {
+      "L": 29,
+      "shape": [
+        2816
+      ],
+      "min": 33.5,
+      "max": 33.5,
+      "mean": 33.5
+    }
+  ],
+  "final_norm_keys": [
+    "output_norm.weight",
+    "rope_freqs.weight",
+    "token_embd.weight"
+  ],
+  "elapsed_s": 19.96,
+  "findings": [
+    {
+      "check": "main_gguf_open",
+      "status": "PASS",
+      "detail": "arch=gemma4, tensors=658, open_s=10.351, rss=1046.76MB"
+    },
+    {
+      "check": "tensor_alignment_32",
+      "status": "PASS",
+      "detail": "unaligned=0"
+    },
+    {
+      "check": "layer_topology_audit",
+      "status": "PASS",
+      "detail": "n_layers=30, distinct_layer_sigs=2, suffixes=['attn_k.weight', 'attn_k_norm.weight', 'attn_norm.weight', 'attn_output.weight', 'attn_q.weight', 'attn_q_norm.weight', 'attn_v.weight', 'ffn_down.weight', 'ffn_down_exps.scale', 'ffn_down_exps.weight', 'ffn_gate.weight', 'ffn_gate_inp.scale', 'ffn_gate_inp.weight', 'ffn_gate_up_exps.weight', 'ffn_norm.weight', 'ffn_up.weight', 'layer_output_scale.weight', 'post_attention_norm.weight', 'post_ffw_norm.weight', 'post_ffw_norm_1.weight', 'post_ffw_norm_2.weight', 'pre_ffw_norm_2.weight']"
+    },
+    {
+      "check": "mmproj_companion_discovery",
+      "status": "PASS",
+      "detail": "found=['/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/mmproj-gemma-4-26B-A4B-it-QAT-BF16.gguf'], tensors=356"
+    },
+    {
+      "check": "detect_arch_tier",
+      "status": "PASS",
+      "detail": "tier=tier3"
+    },
+    {
+      "check": "discover_2d_all",
+      "status": "PASS",
+      "detail": "all=205, last5=34"
+    },
+    {
+      "check": "discover_2d_edge_empty_oob",
+      "status": "PASS",
+      "detail": "empty=0, oob=0"
+    },
+    {
+      "check": "discover_2d_no_suspicious",
+      "status": "PASS",
+      "detail": "suspicious=[] (total 0)"
+    },
+    {
+      "check": "scale_core_auto_plan",
+      "status": "PASS",
+      "detail": "real_small=basis_lozo_llama, real_120gb=streaming_dsir_packed, gpu_1x48gb=cuda_single_gpu, gpu_8x80gb=fsdp2_ddp_multigpu"
+    },
+    {
+      "check": "codegen_pytorch_supported",
+      "status": "PASS",
+      "detail": "{'supported': False, 'reason': \"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now.\", 'tier': 2}"
+    },
+    {
+      "check": "codegen_pytorch_extract_spec_refusal",
+      "status": "PASS",
+      "detail": "cleanly rejected: ValueError: Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now."
+    },
+    {
+      "check": "codegen_pytorch_family_prefix",
+      "status": "PASS",
+      "detail": "'gemma4' in FAMILY_PREFIX = False"
+    },
+    {
+      "check": "study_core_tok_rule",
+      "status": "INFO",
+      "detail": "available=['ACT_TEXT', 'ENGINE_OPS', 'FORMATS', 'GGML_QUANT_SIZES', 'GROUPS', 'NO_ROPE', 'Path', 'SETTINGS', '_LIVE_PROBES', '_LOCK', '_LiveRecorder', '_OPEN', '__builtins__', '__cached__', '__doc__', '__file__', '__loader__', '__name__', '__package__', '__spec__']"
+    },
+    {
+      "check": "trace_core_load_gemma4",
+      "status": "PASS",
+      "detail": "cls=Gemma4, n_layer=30, D=2816, kv_from_start=30, kv_bugs=[], rss=7018.29MB"
+    },
+    {
+      "check": "trace_core_tensor_contract",
+      "status": "PASS",
+      "detail": "notes=5: ['L5: info no attn_v (K reused as V)', 'L11: info no attn_v (K reused as V)', 'L17: info no attn_v (K reused as V)', 'L23: info no attn_v (K reused as V)', 'L29: info no attn_v (K reused as V)']"
+    },
+    {
+      "check": "trace_core_head_layout_all_layers",
+      "status": "PASS",
+      "detail": "30 layers ok"
+    },
+    {
+      "check": "trace_core_kinds",
+      "status": "PASS",
+      "detail": "unique=['attention', 'sliding attention']"
+    }
+  ]
+}

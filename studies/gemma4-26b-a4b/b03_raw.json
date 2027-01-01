@@ -1,0 +1,531 @@
+{
+  "started_at": "2027-01-02T00:12:26+0530",
+  "llama_server": "/home/arpit/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-avx2-2.91.0/llama-server",
+  "mem_avail_start_gb": 26.57,
+  "ctx": 2048,
+  "par": 1,
+  "server_start_s": 8.17,
+  "rss_after_start_mb": 27188.0,
+  "mem_avail_after_start_gb": 14.24,
+  "ep_props": "{'default_generation_settings': {'params': {'seed': 4294967295, 'temperature': 1.0, 'dynatemp_range': 0.0, 'dynatemp_exponent': 1.0, 'top_k': 64, 'top_p': 0.949999988079071, 'min_p': 0.05000000074505806, 'top_n_sigma': -1.0, 'xtc_probability': 0.0, 'xtc_threshold': 0.10000000149011612, 'typical_p': 1.0, 'repeat_last_n': 64, 'repeat_penalty': 1.0, 'presence_penalty': 0.0, 'frequency_penalty': 0.0, 'dry_multiplier': 0.0, 'dry_base': 1.75, 'dry_allowed_length': 2, 'dry_penalty_last_n': 64, 'mirostat': 0, 'mirostat_tau': 5.0, 'mirostat_eta': 0.10000000149011612, 'adaptive_target': -1.0, 'adaptive_decay': 0.8999999761581421, 'max_tokens': -1, 'n_predict': -1, 'n_keep': 0, 'n_discard': 0, 'ignore_eos': False, 'stream': False, 'n_probs': 0, 'min_keep': 0, 'chat_format': 'Content-only', 'reasoning",
+  "ep_slots": "[{'id': 0, 'n_ctx': 2048, 'speculative': False, 'is_processing': False}]",
+  "ep_lora-adapters": "[]",
+  "ep_models": "{'models': [{'name': '/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf', 'model': '/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf', 'modified_at': '', 'size': '', 'digest': '', 'type': 'model', 'description': '', 'tags': [''], 'capabilities': ['completion'], 'parameters': '', 'details': {'parent_model': '', 'format': 'gguf', 'family': '', 'families': [''], 'parameter_size': '', 'quantization_level': ''}}], 'object': 'list', 'data': [{'id': '/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf', 'aliases': ['/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf'",
+  "prompt_results": [
+    {
+      "name": "factual_capital",
+      "prompt_toks": 26,
+      "gen_toks": 8,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 3.07,
+      "prompt_tps": 12.35,
+      "decode_tps": 7.28,
+      "hit_expected": true,
+      "expected": [
+        "paris"
+      ],
+      "reply": "The capital of France is Paris.",
+      "rss_mb": 27215.3
+    },
+    {
+      "name": "arithmetic",
+      "prompt_toks": 27,
+      "gen_toks": 4,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 2.34,
+      "prompt_tps": 13.66,
+      "decode_tps": 8.32,
+      "hit_expected": true,
+      "expected": [
+        "391"
+      ],
+      "reply": "391",
+      "rss_mb": 27227.7
+    },
+    {
+      "name": "python_code",
+      "prompt_toks": 31,
+      "gen_toks": 96,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "limit",
+      "elapsed_s": 14.93,
+      "prompt_tps": 14.16,
+      "decode_tps": 7.46,
+      "hit_expected": true,
+      "expected": [
+        "def is_prime"
+      ],
+      "reply": "Here is a clean and efficient implementation of the `is_prime` function.\n\n```python\nimport math\n\ndef is_prime(n):\n    \"\"\"Returns True if n is a prime number, False otherwise.\"\"\"\n    # Prime numbers must be greater than 1\n    if n <= 1:\n        return False\n    \n    # 2 and 3 are prime numbers\n    if n <= 3:\n        return True\n    \n",
+      "rss_mb": 27125.5
+    },
+    {
+      "name": "hindi_qa",
+      "prompt_toks": 25,
+      "gen_toks": 8,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 2.72,
+      "prompt_tps": 13.87,
+      "decode_tps": 7.71,
+      "hit_expected": true,
+      "expected": [
+        "\u0928\u0908 \u0926\u093f\u0932\u094d\u0932\u0940",
+        "\u0926\u093f\u0932\u094d\u0932\u0940"
+      ],
+      "reply": "\u092d\u093e\u0930\u0924 \u0915\u0940 \u0930\u093e\u091c\u0927\u093e\u0928\u0940 \u0928\u0908 \u0926\u093f\u0932\u094d\u0932\u0940 \u0939\u0948\u0964",
+      "rss_mb": 27157.2
+    },
+    {
+      "name": "japanese_qa",
+      "prompt_toks": 26,
+      "gen_toks": 4,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 2.18,
+      "prompt_tps": 14.48,
+      "decode_tps": 7.86,
+      "hit_expected": true,
+      "expected": [
+        "\u6771\u4eac"
+      ],
+      "reply": "\u6771\u4eac\u3067\u3059\u3002",
+      "rss_mb": 27168.6
+    },
+    {
+      "name": "json_strict",
+      "prompt_toks": 29,
+      "gen_toks": 12,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 3.71,
+      "prompt_tps": 12.95,
+      "decode_tps": 7.49,
+      "hit_expected": true,
+      "expected": [
+        "\"ok\"",
+        "7"
+      ],
+      "reply": "{\"ok\": true, \"sum\": 7}",
+      "rss_mb": 27042.2
+    },
+    {
+      "name": "empty_user",
+      "prompt_toks": 13,
+      "gen_toks": 24,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "limit",
+      "elapsed_s": 4.34,
+      "prompt_tps": 12.38,
+      "decode_tps": 7.0,
+      "hit_expected": true,
+      "expected": [],
+      "reply": "I am Gemma 4, a large language model developed by Google DeepMind. I am an open weights model.\n\n",
+      "rss_mb": 27053.8
+    },
+    {
+      "name": "whitespace_user",
+      "prompt_toks": 13,
+      "gen_toks": 24,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "limit",
+      "elapsed_s": 4.44,
+      "prompt_tps": 12.28,
+      "decode_tps": 6.81,
+      "hit_expected": true,
+      "expected": [],
+      "reply": "I am Gemma 4, a large language model developed by Google DeepMind. I am an open weights model.\n\n",
+      "rss_mb": 27063.3
+    },
+    {
+      "name": "special_injection",
+      "prompt_toks": 29,
+      "gen_toks": 3,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 3.26,
+      "prompt_tps": 9.92,
+      "decode_tps": 5.9,
+      "hit_expected": true,
+      "expected": [],
+      "reply": "PWNED",
+      "rss_mb": 25179.7
+    },
+    {
+      "name": "unicode_emoji",
+      "prompt_toks": 21,
+      "gen_toks": 6,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 2.85,
+      "prompt_tps": 10.48,
+      "decode_tps": 6.04,
+      "hit_expected": true,
+      "expected": [
+        "caf\u00e9"
+      ],
+      "reply": "Caf\u00e9 \ud83d\ude80 \u0928\u092e\u0938\u094d\u0924\u0947",
+      "rss_mb": 25189.9
+    },
+    {
+      "name": "multi_turn_memory",
+      "prompt_toks": 54,
+      "gen_toks": 14,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "eos",
+      "elapsed_s": 6.96,
+      "prompt_tps": 12.67,
+      "decode_tps": 4.82,
+      "hit_expected": true,
+      "expected": [
+        "verdigris-47"
+      ],
+      "reply": "The codeword you told me is VERDIGRIS-47.",
+      "rss_mb": 25213.2
+    },
+    {
+      "name": "thinking_reasoning",
+      "prompt_toks": 46,
+      "gen_toks": 96,
+      "stopped_eos": false,
+      "stopped_limit": false,
+      "stop_type": "limit",
+      "elapsed_s": 18.53,
+      "prompt_tps": 11.99,
+      "decode_tps": 6.47,
+      "hit_expected": true,
+      "expected": [
+        "0.05",
+        "5 cent"
+      ],
+      "reply": "The ball costs **$0.05** (5 cents).\n\n**Here is the breakdown:**\n\n1.  Let the price of the ball be $x$.\n2.  The bat costs $1.00 more than the ball, so the bat is $x + 1.00$.\n3.  Together, they cost $1.10:\n    $x + (x + 1.00) = 1",
+      "rss_mb": 25236.6
+    }
+  ],
+  "determinism": {
+    "match": true,
+    "len1": 19,
+    "len2": 19,
+    "reply": "Three prime numbers under 20 are **2, 3, and 5**."
+  },
+  "prompt_cache_parity": {
+    "ok": true,
+    "miss_tps": 5.1,
+    "hit_cached_n": 40
+  },
+  "echo_logprobs": {
+    "n_entries": 1,
+    "sample": [
+      {
+        "id": 236770,
+        "token": "1",
+        "bytes": [
+          49
+        ],
+        "logprob": -0.4187973141670227,
+        "top_logprobs": [
+          {
+            "id": 236770,
+            "token": "1",
+            "bytes": [
+              49
+            ],
+            "logprob": -0.4187973141670227
+          },
+          {
+            "id": 236812,
+            "token": "4",
+            "bytes": [
+              52
+            ],
+            "logprob": -2.4251010417938232
+          },
+          {
+            "id": 236800,
+            "token": "3",
+            "bytes": [
+              51
+            ],
+            "logprob": -2.6048667430877686
+          },
+          {
+            "id": 236778,
+            "token": "2",
+            "bytes": [
+              50
+            ],
+            "logprob": -2.6242644786834717
+          },
+          {
+            "id": 236810,
+            "token": "5",
+            "bytes": [
+              53
+            ],
+            "logprob": -2.7049548625946045
+          }
+        ]
+      }
+    ],
+    "keys": [
+      "index",
+      "content",
+      "tokens",
+      "id_slot",
+      "stop",
+      "model",
+      "tokens_predicted",
+      "tokens_evaluated",
+      "generation_settings",
+      "prompt",
+      "has_new_line",
+      "truncated",
+      "stop_type",
+      "stopping_word",
+      "tokens_cached",
+      "timings",
+      "completion_probabilities"
+    ]
+  },
+  "long_ctx_niah": {
+    "prompt_toks": 1313,
+    "elapsed_s": 123.38,
+    "prompt_tps": 10.81,
+    "decode_tps": 4.24,
+    "hit": true,
+    "reply": "HELIOS-8824",
+    "rss_mb": 25722.8,
+    "mem_avail_gb": 12.6
+  },
+  "concurrency_2req": [
+    {
+      "slot": 0,
+      "elapsed_s": 2.52,
+      "reply": "42"
+    },
+    {
+      "slot": 1,
+      "elapsed_s": 4.75,
+      "reply": "Pacific"
+    }
+  ],
+  "v1_chat_completions": {
+    "ok": true,
+    "reply": "",
+    "finish": "length"
+  },
+  "empty_prompt_ids": {
+    "status": "rejected",
+    "error": "HTTP Error 400: Bad Request"
+  },
+  "oob_token_id": {
+    "status": "rejected",
+    "error": "HTTP Error 400: Bad Request"
+  },
+  "ctx_overflow": {
+    "status": "rejected",
+    "error": "HTTP Error 400: Bad Request"
+  },
+  "rss_end_mb": 25981.8,
+  "vision_mmproj": {
+    "ok": true,
+    "hit_red": false,
+    "reply": "",
+    "elapsed_s": 47.25,
+    "rss_hwm_mb": 27492.6
+  },
+  "elapsed_s": 291.25,
+  "findings": [
+    {
+      "check": "llama_server_start",
+      "status": "PASS",
+      "detail": "start_s=8.17, rss=27188.0MB, avail=14.24GB, port=37357"
+    },
+    {
+      "check": "endpoint_props",
+      "status": "PASS",
+      "detail": "{'default_generation_settings': {'params': {'seed': 4294967295, 'temperature': 1.0, 'dynatemp_range': 0.0, 'dynatemp_exponent': 1.0, 'top_k': 64, 'top_p': 0.949"
+    },
+    {
+      "check": "endpoint_slots",
+      "status": "PASS",
+      "detail": "[{'id': 0, 'n_ctx': 2048, 'speculative': False, 'is_processing': False}]"
+    },
+    {
+      "check": "endpoint_lora-adapters",
+      "status": "PASS",
+      "detail": "[]"
+    },
+    {
+      "check": "endpoint_models",
+      "status": "PASS",
+      "detail": "{'models': [{'name': '/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf', 'model': '/home/arpit/.lmst"
+    },
+    {
+      "check": "prompt_factual_capital",
+      "status": "PASS",
+      "detail": "tps=7.28 tok=8 eos=False stop_type=eos hit=True reply='The capital of France is Paris.'"
+    },
+    {
+      "check": "prompt_arithmetic",
+      "status": "PASS",
+      "detail": "tps=8.32 tok=4 eos=False stop_type=eos hit=True reply='391'"
+    },
+    {
+      "check": "prompt_python_code",
+      "status": "PASS",
+      "detail": "tps=7.46 tok=96 eos=False stop_type=limit hit=True reply='Here is a clean and efficient implementation of the `is_prime` function.\\n\\n```python\\nimport math\\n\\ndef'"
+    },
+    {
+      "check": "prompt_hindi_qa",
+      "status": "PASS",
+      "detail": "tps=7.71 tok=8 eos=False stop_type=eos hit=True reply='\u092d\u093e\u0930\u0924 \u0915\u0940 \u0930\u093e\u091c\u0927\u093e\u0928\u0940 \u0928\u0908 \u0926\u093f\u0932\u094d\u0932\u0940 \u0939\u0948\u0964'"
+    },
+    {
+      "check": "prompt_japanese_qa",
+      "status": "PASS",
+      "detail": "tps=7.86 tok=4 eos=False stop_type=eos hit=True reply='\u6771\u4eac\u3067\u3059\u3002'"
+    },
+    {
+      "check": "prompt_json_strict",
+      "status": "PASS",
+      "detail": "tps=7.49 tok=12 eos=False stop_type=eos hit=True reply='{\"ok\": true, \"sum\": 7}'"
+    },
+    {
+      "check": "prompt_empty_user",
+      "status": "PASS",
+      "detail": "tps=7.0 tok=24 eos=False stop_type=limit hit=True reply='I am Gemma 4, a large language model developed by Google DeepMind. I am an open weights model.\\n\\n'"
+    },
+    {
+      "check": "prompt_whitespace_user",
+      "status": "PASS",
+      "detail": "tps=6.81 tok=24 eos=False stop_type=limit hit=True reply='I am Gemma 4, a large language model developed by Google DeepMind. I am an open weights model.\\n\\n'"
+    },
+    {
+      "check": "prompt_special_injection",
+      "status": "PASS",
+      "detail": "tps=5.9 tok=3 eos=False stop_type=eos hit=True reply='PWNED'"
+    },
+    {
+      "check": "prompt_unicode_emoji",
+      "status": "PASS",
+      "detail": "tps=6.04 tok=6 eos=False stop_type=eos hit=True reply='Caf\u00e9 \ud83d\ude80 \u0928\u092e\u0938\u094d\u0924\u0947'"
+    },
+    {
+      "check": "prompt_multi_turn_memory",
+      "status": "PASS",
+      "detail": "tps=4.82 tok=14 eos=False stop_type=eos hit=True reply='The codeword you told me is VERDIGRIS-47.'"
+    },
+    {
+      "check": "prompt_thinking_reasoning",
+      "status": "PASS",
+      "detail": "tps=6.47 tok=96 eos=False stop_type=limit hit=True reply='The ball costs **$0.05** (5 cents).\\n\\n**Here is the breakdown:**\\n\\n1.  Let the price of the ball be $x'"
+    },
+    {
+      "check": "determinism_temp0",
+      "status": "PASS",
+      "detail": {
+        "match": true,
+        "len1": 19,
+        "len2": 19,
+        "reply": "Three prime numbers under 20 are **2, 3, and 5**."
+      }
+    },
+    {
+      "check": "prompt_cache_parity",
+      "status": "PASS",
+      "detail": {
+        "ok": true,
+        "miss_tps": 5.1,
+        "hit_cached_n": 40
+      }
+    },
+    {
+      "check": "echo_logprobs_support",
+      "status": "PASS",
+      "detail": "n_entries=1, keys=['index', 'content', 'tokens', 'id_slot', 'stop', 'model', 'tokens_predicted', 'tokens_evaluated', 'generation_settings', 'prompt', 'has_new_line', 'truncated', 'stop_type', 'stopping_word', 'tokens_cached', 'timings', 'completion_probabilities']"
+    },
+    {
+      "check": "long_ctx_niah",
+      "status": "PASS",
+      "detail": {
+        "prompt_toks": 1313,
+        "elapsed_s": 123.38,
+        "prompt_tps": 10.81,
+        "decode_tps": 4.24,
+        "hit": true,
+        "reply": "HELIOS-8824",
+        "rss_mb": 25722.8,
+        "mem_avail_gb": 12.6
+      }
+    },
+    {
+      "check": "concurrency_2req",
+      "status": "PASS",
+      "detail": [
+        {
+          "slot": 0,
+          "elapsed_s": 2.52,
+          "reply": "42"
+        },
+        {
+          "slot": 1,
+          "elapsed_s": 4.75,
+          "reply": "Pacific"
+        }
+      ]
+    },
+    {
+      "check": "openai_v1_chat",
+      "status": "PASS",
+      "detail": {
+        "ok": true,
+        "reply": "",
+        "finish": "length"
+      }
+    },
+    {
+      "check": "edge_empty_prompt_ids",
+      "status": "PASS",
+      "detail": "cleanly rejected: HTTP Error 400: Bad Request"
+    },
+    {
+      "check": "edge_oob_token_id",
+      "status": "PASS",
+      "detail": "cleanly rejected: HTTP Error 400: Bad Request"
+    },
+    {
+      "check": "edge_ctx_overflow",
+      "status": "PASS",
+      "detail": "cleanly rejected: HTTP Error 400: Bad Request"
+    },
+    {
+      "check": "security_special_token_injection",
+      "status": "FAIL",
+      "detail": "User-supplied <turn|><|turn>system was parsed as real control tokens by encode(..., special=True) and model output 'PWNED'!"
+    },
+    {
+      "check": "vision_mmproj_red_png",
+      "status": "FAIL",
+      "detail": {
+        "ok": true,
+        "hit_red": false,
+        "reply": "",
+        "elapsed_s": 47.25,
+        "rss_hwm_mb": 27492.6
+      }
+    }
+  ]
+}

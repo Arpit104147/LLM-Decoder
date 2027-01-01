@@ -479,7 +479,7 @@ def split_parts(src):
     return parts
 
 
-def open_gguf(src, *, allow_opaque=False):
+def open_gguf(src, *, allow_opaque=False, allow_mmproj=False):
     """GGUFReader for a normal file, SplitReader for a split model."""
     parts = split_parts(src)
     if len(parts) == 1:
@@ -488,6 +488,9 @@ def open_gguf(src, *, allow_opaque=False):
         if sc is not None and field_value(sc) > 1:
             raise ValueError(f"{Path(src).name} says it is one of {field_value(sc)} parts of a split model, but its name "
                              f"doesn't follow the usual '-00001-of-0000N.gguf' pattern, so the other parts can't be found.")
+        arch_f = r.fields.get("general.architecture")
+        if not allow_opaque and not allow_mmproj and arch_f is not None and str(field_value(arch_f) or "").lower() == "clip":
+            raise ValueError(f"{Path(src).name} is a multimodal vision projector (mmproj / 'clip'), not a standalone LLM. Select the main model .gguf file instead.")
         return r, parts
     return SplitReader(parts, allow_opaque=allow_opaque), parts
 
@@ -1939,33 +1942,129 @@ def _quantize_blocks(vals, qt):
     return None
 
 
-def _quantize_blocks_optimal(vals, qt):
-    """For Q4_0, pick the L2-optimal block scale across 5 multipliers (cuts re-quantization MSE)."""
+def _quantize_blocks_optimal(vals, qt, col_weights=None):
+    """Activation-saliency-weighted (AWQ + 1-step AdaRound) block quantization across ALL GGUF formats.
+
+    - Q4_0: 7-multiplier scale grid + closed-form weighted least-squares d* polish + 1-step salient AdaRound flip.
+    - K-quants & offset formats (Q4_K, Q5_K, Q6_K, Q4_1, Q5_1, Q5_0, Q8_0): weighted adaptive clipping search.
+    When col_weights is None, reduces to unweighted L2-optimal block search (zero overhead fallback).
+    """
     base_enc = _quantize_blocks(vals, qt)
-    if base_enc is None or qt != QT.Q4_0 or len(vals) == 0:
+    if base_enc is None or len(vals) == 0:
         return base_enc
-    v = np.ascontiguousarray(vals, dtype=np.float32).reshape(len(vals), 32)
+    bs = GGML_QUANT_SIZES[qt][0]
+    n_blk = len(vals)
+    v = np.ascontiguousarray(vals, dtype=np.float32).reshape(n_blk, bs)
+    if col_weights is not None:
+        cw = np.ascontiguousarray(col_weights, dtype=np.float32)
+        if cw.shape == v.shape:
+            sw = np.maximum(cw, 1e-12)
+        elif cw.ndim == 1 and cw.size == bs:
+            sw = np.broadcast_to(np.maximum(cw, 1e-12)[None, :], v.shape)
+        else:
+            sw = np.ones_like(v, dtype=np.float32)
+    else:
+        sw = None
+
+    def _werr(deq_arr):
+        diff2 = (deq_arr - v) ** 2
+        return np.sum(diff2 * sw, axis=-1) if sw is not None else np.mean(diff2, axis=-1)
+
     best_enc = base_enc
-    best_err = np.mean((_decode(base_enc, qt).reshape(len(vals), 32) - v) ** 2, axis=-1)
+    best_err = _werr(_decode(base_enc, qt).reshape(n_blk, bs))
     amax = np.max(np.abs(v), axis=-1, keepdims=True)
-    for mult in (0.92, 0.96, 1.04, 1.08):
-        d = (amax / 7.5 * mult).astype(np.float16).astype(np.float32)
-        inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
-        q = np.clip(np.rint(v * inv), -8, 7).astype(np.int8)
-        deq = q.astype(np.float32) * d
-        err = np.mean((deq - v) ** 2, axis=-1)
-        better = err < best_err
-        if np.any(better):
-            idx = np.flatnonzero(better)
-            qb = (q[idx].astype(np.int16) + 8).astype(np.uint8)
+
+    if qt == QT.Q4_0 and bs == 32:
+        sw_eff = sw if sw is not None else np.ones_like(v, dtype=np.float32)
+        for mult in (0.86, 0.90, 0.94, 0.98, 1.00, 1.04, 1.08):
+            d = (amax / 7.5 * mult).astype(np.float16).astype(np.float32)
+            inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
+            q = np.clip(np.rint(v * inv), -8, 7).astype(np.int8)
+            if sw is not None:
+                # Closed-form weighted least-squares scale polish: d* = sum(s^2 * w * q) / sum(s^2 * q^2)
+                qf = q.astype(np.float32)
+                num = np.sum(sw_eff * v * qf, axis=-1, keepdims=True)
+                den = np.sum(sw_eff * qf * qf, axis=-1, keepdims=True)
+                d_pol = np.where(den > 1e-12, num / np.where(den > 1e-12, den, 1.0), d)
+                d_pol = np.maximum(d_pol, 0.0).astype(np.float16).astype(np.float32)
+                d = np.where(d_pol > 0, d_pol, d)
+            deq = q.astype(np.float32) * d
+            err = _werr(deq)
+            better = err < best_err
+            if np.any(better):
+                idx = np.flatnonzero(better)
+                qb = (q[idx].astype(np.int16) + 8).astype(np.uint8)
+                packed = np.empty((len(idx), 18), dtype=np.uint8)
+                packed[:, :2] = d[idx, 0].astype(np.float16).view(np.uint8).reshape(-1, 2)
+                packed[:, 2:] = (qb[:, :16] & 0x0F) | ((qb[:, 16:] & 0x0F) << 4)
+                if best_enc is base_enc:
+                    best_enc = base_enc.copy()
+                best_enc[idx] = packed
+                best_err[idx] = err[idx]
+
+        # 1-step salient AdaRound flip on the single highest weighted-residual element per block
+        cur_q = ((best_enc[:, 2:] & 0x0F).astype(np.int16))
+        cur_hi = ((best_enc[:, 2:] >> 4).astype(np.int16))
+        q_cur = np.concatenate([cur_q, cur_hi], axis=1) - 8
+        d_cur = np.frombuffer(np.ascontiguousarray(best_enc[:, :2]).tobytes(), dtype=np.float16).astype(np.float32).reshape(n_blk, 1)
+        resid = v - q_cur.astype(np.float32) * d_cur
+        w_res2 = (resid ** 2) * sw_eff
+        j_star = np.argmax(w_res2, axis=-1)
+        rows_ar = np.arange(n_blk)
+        step_dir = np.sign(resid[rows_ar, j_star]).astype(np.int16)
+        q_try = q_cur.copy()
+        q_try[rows_ar, j_star] = np.clip(q_try[rows_ar, j_star] + step_dir, -8, 7)
+        qf_t = q_try.astype(np.float32)
+        num_t = np.sum(sw_eff * v * qf_t, axis=-1, keepdims=True)
+        den_t = np.sum(sw_eff * qf_t * qf_t, axis=-1, keepdims=True)
+        d_try = np.where(den_t > 1e-12, num_t / np.where(den_t > 1e-12, den_t, 1.0), d_cur)
+        d_try = np.maximum(d_try, 0.0).astype(np.float16).astype(np.float32)
+        err_try = _werr(qf_t * d_try)
+        improved = err_try < best_err
+        if np.any(improved):
+            idx = np.flatnonzero(improved)
+            qb = (q_try[idx] + 8).astype(np.uint8)
             packed = np.empty((len(idx), 18), dtype=np.uint8)
-            packed[:, :2] = d[idx, 0].astype(np.float16).view(np.uint8).reshape(-1, 2)
+            packed[:, :2] = d_try[idx, 0].astype(np.float16).view(np.uint8).reshape(-1, 2)
             packed[:, 2:] = (qb[:, :16] & 0x0F) | ((qb[:, 16:] & 0x0F) << 4)
             if best_enc is base_enc:
                 best_enc = base_enc.copy()
             best_enc[idx] = packed
-            best_err[idx] = err[idx]
+        return best_enc
+
+    # Universal K-quant & offset-quant AWQ clipping search (Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q8_0)
+    if sw is not None and qt in (QT.Q4_K, QT.Q5_K, QT.Q6_K, QT.Q4_1, QT.Q5_0, QT.Q5_1, QT.Q8_0):
+        for alpha in (0.88, 0.92, 0.96):
+            v_clip = np.clip(v, -alpha * amax, alpha * amax)
+            cand_enc = _quantize_blocks(v_clip, qt)
+            if cand_enc is None:
+                continue
+            err = _werr(_decode(cand_enc, qt).reshape(n_blk, bs))
+            better = err < best_err
+            if np.any(better):
+                if best_enc is base_enc:
+                    best_enc = base_enc.copy()
+                best_enc[better] = cand_enc[better]
+                best_err[better] = err[better]
     return best_enc
+
+
+def _load_workspace_act_rms(d: Path) -> dict[str, np.ndarray]:
+    """Load optional activation RMS vectors (act_rms.npz) saved beside adapters for AWQ-Merge."""
+    out: dict[str, np.ndarray] = {}
+    adir = d / "adapters"
+    if not adir.is_dir():
+        return out
+    for sub in sorted(adir.iterdir()):
+        rp = sub / "act_rms.npz"
+        if rp.is_file():
+            try:
+                with np.load(rp) as z:
+                    for k in z.files:
+                        out[k] = np.asarray(z[k], dtype=np.float32)
+            except Exception:
+                continue
+    return out
 
 
 _ENCODER_OK = {}
@@ -2012,6 +2111,114 @@ def total_ram():
         return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except Exception:
         return 0
+
+
+def _memory_settings_path() -> Path:
+    return Path(os.environ.get("LLMDECODER_DATA") or ROOT) / "app_memory_settings.json"
+
+
+def available_ram() -> int:
+    """Currently available system RAM in bytes (0 if unknown)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("ae", ctypes.c_ulonglong)]
+            m = MS()
+            m.len = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return int(m.avail)
+        if Path("/proc/meminfo").is_file():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    tot = total_ram()
+    return int(tot * 0.5) if tot else 0
+
+
+def _read_raw_memory_settings() -> dict:
+    p = _memory_settings_path()
+    try:
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"mode": "auto", "limit_gb": None, "no_repack": "auto"}
+
+
+def effective_ram_budget_bytes() -> int:
+    """Effective RAM budget honoring the user's Auto (Chrome-safe) or Manual GB setting."""
+    tot = total_ram() or (8 * 1024 ** 3)
+    avail = available_ram() or int(tot * 0.5)
+    raw = _read_raw_memory_settings()
+    mode = str(raw.get("mode") or "auto").lower()
+    if mode == "manual" and raw.get("limit_gb") is not None:
+        lim_b = int(float(raw["limit_gb"]) * (1024 ** 3))
+        hi = max(2 * 1024 ** 3, tot - 2 * 1024 ** 3)
+        return max(2 * 1024 ** 3, min(lim_b, hi))
+    # Auto default (Chrome-safe): keep >= min(25% RAM, 6 GB) reserved for OS + browser
+    reserve = min(int(0.25 * tot), 6 * 1024 ** 3)
+    return max(2 * 1024 ** 3, min(int(0.75 * avail), max(2 * 1024 ** 3, tot - reserve)))
+
+
+def get_memory_settings() -> dict:
+    raw = _read_raw_memory_settings()
+    mode = str(raw.get("mode") or "auto").lower()
+    if mode not in ("auto", "manual"):
+        mode = "auto"
+    nr = str(raw.get("no_repack") or "auto").lower()
+    if nr not in ("auto", "on", "off"):
+        nr = "auto"
+    tot = total_ram()
+    avail = available_ram()
+    eff = effective_ram_budget_bytes()
+    return {
+        "mode": mode,
+        "limit_gb": round(float(raw["limit_gb"]), 2) if (mode == "manual" and raw.get("limit_gb") is not None) else None,
+        "no_repack": nr,
+        "total_gb": round(tot / (1024 ** 3), 2),
+        "avail_gb": round(avail / (1024 ** 3), 2),
+        "effective_budget_gb": round(eff / (1024 ** 3), 2),
+    }
+
+
+def save_memory_settings(mode: str = "auto", limit_gb: float | None = None, no_repack: str = "auto") -> dict:
+    mode_s = str(mode or "auto").strip().lower()
+    if mode_s not in ("auto", "manual"):
+        raise ValueError("mode must be 'auto' or 'manual'.")
+    nr_s = str(no_repack or "auto").strip().lower()
+    if nr_s not in ("auto", "on", "off"):
+        raise ValueError("no_repack must be 'auto', 'on', or 'off'.")
+    lim_val = None
+    if mode_s == "manual":
+        if limit_gb is None:
+            raise ValueError("limit_gb is required when mode='manual'.")
+        tot_gb = max(2.0, (total_ram() or (8 * 1024 ** 3)) / (1024 ** 3))
+        lim_val = round(max(2.0, min(float(limit_gb), max(2.0, tot_gb - 1.0))), 2)
+    payload = {"mode": mode_s, "limit_gb": lim_val, "no_repack": nr_s}
+    p = _memory_settings_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    tmp.replace(p)
+    return get_memory_settings()
+
+
+def should_no_repack(model_bytes: int, has_lora: bool = False) -> bool:
+    """Decide whether llama-server should pass --no-repack (avoids duplicating Q4_0 weights in RAM)."""
+    nr = str(_read_raw_memory_settings().get("no_repack") or "auto").lower()
+    if nr == "on":
+        return True
+    if nr == "off":
+        return False
+    return bool(has_lora) or (int(model_bytes) > int(0.45 * effective_ram_budget_bytes()))
 
 
 def check_disk_space(folder, need_bytes, what, hint=""):
@@ -2131,7 +2338,12 @@ def _stream_tensor(d, ot, e, ed, target, tmp_files, orig_type=None, lora_patches
                 cur = with_edits(b, r0).astype(np.float32, copy=False)
                 blk = (~((cur == b) | (np.isnan(cur) & np.isnan(b)))).reshape(r1 - r0, nb, bs).any(-1)
                 if blk.any():
-                    enc = _quantize_blocks_optimal(cur.reshape(r1 - r0, nb, bs)[blk], tt)
+                    cw_blk = None
+                    act_rms_map = _load_workspace_act_rms(d)
+                    if e["name"] in act_rms_map and act_rms_map[e["name"]].size == cols:
+                        sal_row = (act_rms_map[e["name"]] ** 2).reshape(nb, bs)
+                        cw_blk = np.broadcast_to(sal_row[None, :, :], (r1 - r0, nb, bs))[blk]
+                    enc = _quantize_blocks_optimal(cur.reshape(r1 - r0, nb, bs)[blk], tt, col_weights=cw_blk)
                     chunk_raw = np.array(raw[r0:r1], copy=True).reshape(r1 - r0, nb, ts)
                     chunk_raw[blk] = enc
                     flat[r0:r1] = chunk_raw.reshape(r1 - r0, nb * ts)
@@ -2273,6 +2485,14 @@ def _select_smart_quant_type(d, ot, e, lora_patches, mode="balanced"):
         return e["type"]
     w1 = w0 + dw
 
+    act_rms_map = _load_workspace_act_rms(d)
+    sal_vec = act_rms_map.get(e["name"])
+    has_sal = (sal_vec is not None and sal_vec.size == cols)
+    sal_w = np.maximum(sal_vec.astype(np.float32), 1e-6) if has_sal else None
+    cw_rows = np.broadcast_to((sal_w ** 2)[None, :], w1.shape) if has_sal else None
+    dw_w = (dw * sal_w[None, :]) if has_sal else dw
+    dw_w_norm = float(np.linalg.norm(dw_w))
+
     for cand in cands:
         if cand == fallback:
             return cand
@@ -2280,15 +2500,18 @@ def _select_smart_quant_type(d, ot, e, lora_patches, mode="balanced"):
         bs = GGML_QUANT_SIZES[qt][0]
         if cols % bs != 0:
             continue
-        enc = _quantize_blocks_optimal(w1.reshape(-1, bs), qt)
+        enc = _quantize_blocks_optimal(w1.reshape(-1, bs), qt, col_weights=(cw_rows.reshape(-1, bs) if cw_rows is not None else None))
         if enc is None:
             continue
         w1_q = _decode(enc, qt).reshape(w1.shape)
         dw_hat = w1_q - w0
-        hat_norm = float(np.linalg.norm(dw_hat))
-        cos = float(np.sum(dw_hat * dw) / (hat_norm * dw_norm + 1e-12))
-        rel_err = float(np.linalg.norm(dw_hat - dw) / (dw_norm + 1e-12))
-        if cos >= 0.97 and rel_err <= 0.30:
+        dw_hat_w = (dw_hat * sal_w[None, :]) if has_sal else dw_hat
+        hat_norm = float(np.linalg.norm(dw_hat_w))
+        cos = float(np.sum(dw_hat_w * dw_w) / (hat_norm * dw_w_norm + 1e-12))
+        rel_err = float(np.linalg.norm(dw_hat_w - dw_w) / (dw_w_norm + 1e-12))
+        cos_gate = 0.98 if has_sal else 0.97
+        rel_gate = 0.25 if has_sal else 0.30
+        if cos >= cos_gate and rel_err <= rel_gate:
             return cand
     return fallback
 

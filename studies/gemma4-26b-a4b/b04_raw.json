@@ -1,0 +1,1112 @@
+{
+  "started_at": "2027-01-02T00:26:54+0530",
+  "mem_avail_start_gb": 26.45,
+  "overview": {
+    "elapsed_s": 1.73,
+    "keys": [
+      "path",
+      "parts",
+      "name",
+      "architecture",
+      "file_bytes",
+      "params",
+      "n_tensors",
+      "n_layers",
+      "hidden",
+      "vocab",
+      "context",
+      "settings",
+      "features",
+      "engine",
+      "storage",
+      "layers",
+      "memory",
+      "tokenizer",
+      "has_ngram"
+    ],
+    "engine_support": null,
+    "features": [
+      {
+        "name": "Mixture of experts",
+        "what": "A router sends each token to 8 of 128 expert MLPs."
+      },
+      {
+        "name": "Sliding-window attention",
+        "what": "Some layers only look 1024 tokens back."
+      },
+      {
+        "name": "Tied output",
+        "what": "The token embedding table is reused to score the next token."
+      },
+      {
+        "name": "Weight scales",
+        "what": "Some matrices are stored with a separate multiplier."
+      }
+    ],
+    "dims": null,
+    "tokenizer": {
+      "model": "gemma4",
+      "pre": null,
+      "vocab": 262144,
+      "merges": 514906,
+      "special": [
+        {
+          "id": 0,
+          "text": "<pad>"
+        },
+        {
+          "id": 1,
+          "text": "<eos>"
+        },
+        {
+          "id": 2,
+          "text": "<bos>"
+        },
+        {
+          "id": 3,
+          "text": "<unk>"
+        },
+        {
+          "id": 4,
+          "text": "<mask>"
+        },
+        {
+          "id": 46,
+          "text": "<|tool>"
+        },
+        {
+          "id": 47,
+          "text": "<tool|>"
+        },
+        {
+          "id": 98,
+          "text": "<|think|>"
+        },
+        {
+          "id": 105,
+          "text": "<|turn>"
+        },
+        {
+          "id": 106,
+          "text": "<turn|>"
+        },
+        {
+          "id": 255999,
+          "text": "<|image>"
+        },
+        {
+          "id": 256000,
+          "text": "<|audio>"
+        },
+        {
+          "id": 258880,
+          "text": "<|image|>"
+        },
+        {
+          "id": 258881,
+          "text": "<|audio|>"
+        },
+        {
+          "id": 258882,
+          "text": "<image|>"
+        },
+        {
+          "id": 258883,
+          "text": "<audio|>"
+        },
+        {
+          "id": 258884,
+          "text": "<|video|>"
+        }
+      ],
+      "n_special": 17,
+      "how": "BPE on characters, with spaces written as \u2581.",
+      "bos": 2,
+      "eos": 1,
+      "adds_bos": true,
+      "has_chat_template": true,
+      "pattern": null
+    }
+  },
+  "pipeline": {
+    "elapsed_s": 0.02,
+    "keys": [
+      "architecture",
+      "name",
+      "n_layers",
+      "hidden",
+      "vocab",
+      "pre",
+      "types",
+      "post",
+      "visits",
+      "layers",
+      "status_note"
+    ],
+    "n_steps_or_layers": 30,
+    "sample": "{'architecture': 'gemma4', 'name': 'Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized', 'n_layers': 30, 'hidden': 2816, 'vocab': 262144, 'pre': [{'kind': 'tokens', 'title': 'Text becomes tokens', 'say': 'The tokenizer cuts the text into pieces from a vocabulary of 262,144 and gives each an id.', 'math': ['ids = tokenizer(text)', 'BPE on characters, with spaces written as \u2581.'], 'tensors': [], 'status': 'checked'}, {'kind': 'embed', 'title': 'Each id picks a row of the embedding table', 'say': \"Row number id of the table is the token's starting vector of 2,816 numbers.\", 'math': ['x = E[id]        E: 262,144 \u00d7 2,816', 'x = x \u00d7 53.07'], 'tensors': [{'part': 'E', 'name': 'token_embd.weight', 'shape': (262144, 2816), 'type': 'Q6_K', 'bytes': 605552640, 'shard': 'gemma-4-26B-A4B-it-QAT-Q4_0.gguf', "
+  },
+  "tokenize_hi": {
+    "elapsed_s": 0.33,
+    "preview": "{'ids': [9259, 1902, 236888, 173040, 236743, 236778, 236862, 236778, 236784, 236812], 'tokens': [{'id': 9259, 'text': 'Hello', 'special': False}, {'id': 1902, 'text': ' world', 'special': False}, {'id': 236888, 'text': '!', 'special': False}, {'id': 173040, 'text': ' \u0928\u092e\u0938\u094d\u0924\u0947', 'special': False}, {'id': 236743, 'text': ' ', 'special': False}, {'id': 236778, 'text': '2', 'special': False}, {'id': 236862, 'text': '+', 'special': False}, {'id': 236778, 'text': '2', 'special': False}, {'id': 236784, 'text': '=', 'special': False}, {'id': 236812, 'text': '4', 'special': False}], 'pieces': []}"
+  },
+  "film_input": {
+    "elapsed_s": 0.0,
+    "preview": "{'tokens': [{'id': 2, 'text': '<bos>', 'control': True}, {'id': 818, 'text': 'The', 'control': False}, {'id': 5279, 'text': ' capital', 'control': False}, {'id': 529, 'text': ' of', 'control': False}, {'id': 7001, 'text': ' France', 'control': False}, {'id': 563, 'text': ' is', 'control': False}], 'ngram': None}"
+  },
+  "study_open_model": {
+    "arch": null,
+    "n_tensors": 658
+  },
+  "trace_rss_mb": 6725.17,
+  "fix_editable_mlp": [],
+  "fix_editable_attn": [],
+  "parity_prompt": {
+    "text": "The capital of France is",
+    "ids": [
+      2,
+      818,
+      5279,
+      529,
+      7001,
+      563
+    ],
+    "pieces": [
+      "<bos>",
+      "The",
+      " capital",
+      " of",
+      " France",
+      " is"
+    ]
+  },
+  "trace_fwd_fp32_inputs": {
+    "elapsed_s": 59.94,
+    "rss_mb": 10683.71,
+    "has_nan_inf": false,
+    "logit_min": -8.37,
+    "logit_max": 21.5943,
+    "logit_std": 2.9982,
+    "top10": [
+      {
+        "id": 9079,
+        "piece": " Paris",
+        "logit": 21.5943
+      },
+      {
+        "id": 506,
+        "piece": " the",
+        "logit": 21.3744
+      },
+      {
+        "id": 236761,
+        "piece": ".",
+        "logit": 20.131
+      },
+      {
+        "id": 496,
+        "piece": " a",
+        "logit": 19.2643
+      },
+      {
+        "id": 107,
+        "piece": "\n",
+        "logit": 18.8045
+      },
+      {
+        "id": 5596,
+        "piece": " ability",
+        "logit": 18.3132
+      },
+      {
+        "id": 3198,
+        "piece": " least",
+        "logit": 18.0991
+      },
+      {
+        "id": 236764,
+        "piece": ",",
+        "logit": 18.0654
+      },
+      {
+        "id": 528,
+        "piece": " in",
+        "logit": 17.7589
+      },
+      {
+        "id": 1061,
+        "piece": " its",
+        "logit": 17.5567
+      }
+    ],
+    "shared_kv_layers_ran": 0,
+    "rec_keys": [
+      "attn0_i",
+      "attn0_w",
+      "moe0_ids",
+      "moe0_w",
+      "moe0_sg",
+      "moe0_router",
+      "attn1_i",
+      "attn1_w",
+      "moe1_ids",
+      "moe1_w",
+      "moe1_sg",
+      "moe1_router",
+      "attn2_i",
+      "attn2_w",
+      "moe2_ids",
+      "moe2_w",
+      "moe2_sg",
+      "moe2_router",
+      "attn3_i",
+      "attn3_w",
+      "moe3_ids",
+      "moe3_w",
+      "moe3_sg",
+      "moe3_router",
+      "attn4_i",
+      "attn4_w",
+      "moe4_ids",
+      "moe4_w",
+      "moe4_sg",
+      "moe4_router",
+      "attn5_i",
+      "attn5_w",
+      "moe5_ids",
+      "moe5_w",
+      "moe5_sg",
+      "moe5_router",
+      "attn6_i",
+      "attn6_w",
+      "moe6_ids",
+      "moe6_w",
+      "moe6_sg",
+      "moe6_router",
+      "attn7_i",
+      "attn7_w",
+      "moe7_ids",
+      "moe7_w",
+      "moe7_sg",
+      "moe7_router",
+      "attn8_i",
+      "attn8_w",
+      "moe8_ids",
+      "moe8_w",
+      "moe8_sg",
+      "moe8_router",
+      "attn9_i",
+      "attn9_w",
+      "moe9_ids",
+      "moe9_w",
+      "moe9_sg",
+      "moe9_router",
+      "attn10_i",
+      "attn10_w",
+      "moe10_ids",
+      "moe10_w",
+      "moe10_sg",
+      "moe10_router",
+      "attn11_i",
+      "attn11_w",
+      "moe11_ids",
+      "moe11_w",
+      "moe11_sg",
+      "moe11_router",
+      "attn12_i",
+      "attn12_w",
+      "moe12_ids",
+      "moe12_w",
+      "moe12_sg",
+      "moe12_router",
+      "attn13_i",
+      "attn13_w",
+      "moe13_ids",
+      "moe13_w",
+      "moe13_sg",
+      "moe13_router",
+      "attn14_i",
+      "attn14_w",
+      "moe14_ids",
+      "moe14_w",
+      "moe14_sg",
+      "moe14_router",
+      "attn15_i",
+      "attn15_w",
+      "moe15_ids",
+      "moe15_w",
+      "moe15_sg",
+      "moe15_router",
+      "attn16_i",
+      "attn16_w",
+      "moe16_ids",
+      "moe16_w",
+      "moe16_sg",
+      "moe16_router",
+      "attn17_i",
+      "attn17_w",
+      "moe17_ids",
+      "moe17_w",
+      "moe17_sg",
+      "moe17_router",
+      "attn18_i",
+      "attn18_w",
+      "moe18_ids",
+      "moe18_w",
+      "moe18_sg",
+      "moe18_router",
+      "attn19_i",
+      "attn19_w",
+      "moe19_ids",
+      "moe19_w",
+      "moe19_sg",
+      "moe19_router",
+      "attn20_i",
+      "attn20_w",
+      "moe20_ids",
+      "moe20_w",
+      "moe20_sg",
+      "moe20_router",
+      "attn21_i",
+      "attn21_w",
+      "moe21_ids",
+      "moe21_w",
+      "moe21_sg",
+      "moe21_router",
+      "attn22_i",
+      "attn22_w",
+      "moe22_ids",
+      "moe22_w",
+      "moe22_sg",
+      "moe22_router",
+      "attn23_i",
+      "attn23_w",
+      "moe23_ids",
+      "moe23_w",
+      "moe23_sg",
+      "moe23_router",
+      "attn24_i",
+      "attn24_w",
+      "moe24_ids",
+      "moe24_w",
+      "moe24_sg",
+      "moe24_router",
+      "attn25_i",
+      "attn25_w",
+      "moe25_ids",
+      "moe25_w",
+      "moe25_sg",
+      "moe25_router",
+      "attn26_i",
+      "attn26_w",
+      "moe26_ids",
+      "moe26_w",
+      "moe26_sg",
+      "moe26_router",
+      "attn27_i",
+      "attn27_w",
+      "moe27_ids",
+      "moe27_w",
+      "moe27_sg",
+      "moe27_router",
+      "attn28_i",
+      "attn28_w",
+      "moe28_ids",
+      "moe28_w",
+      "moe28_sg",
+      "moe28_router",
+      "attn29_i",
+      "attn29_w",
+      "moe29_ids",
+      "moe29_w",
+      "moe29_sg",
+      "moe29_router",
+      "resid",
+      "a_vec",
+      "m_vec",
+      "a_div",
+      "m_div",
+      "act",
+      "heads",
+      "attn_norm",
+      "mlp_norm",
+      "final_rms"
+    ]
+  },
+  "trace_fwd_q8_cpu_dot": {
+    "elapsed_s": 48.08,
+    "rss_mb": 10683.98,
+    "has_nan_inf": false,
+    "logit_min": -8.37,
+    "logit_max": 21.5943,
+    "logit_std": 2.9982,
+    "top10": [
+      {
+        "id": 9079,
+        "piece": " Paris",
+        "logit": 21.5943
+      },
+      {
+        "id": 506,
+        "piece": " the",
+        "logit": 21.3744
+      },
+      {
+        "id": 236761,
+        "piece": ".",
+        "logit": 20.131
+      },
+      {
+        "id": 496,
+        "piece": " a",
+        "logit": 19.2643
+      },
+      {
+        "id": 107,
+        "piece": "\n",
+        "logit": 18.8045
+      },
+      {
+        "id": 5596,
+        "piece": " ability",
+        "logit": 18.3132
+      },
+      {
+        "id": 3198,
+        "piece": " least",
+        "logit": 18.0991
+      },
+      {
+        "id": 236764,
+        "piece": ",",
+        "logit": 18.0654
+      },
+      {
+        "id": 528,
+        "piece": " in",
+        "logit": 17.7589
+      },
+      {
+        "id": 1061,
+        "piece": " its",
+        "logit": 17.5567
+      }
+    ],
+    "shared_kv_layers_ran": 0,
+    "rec_keys": [
+      "attn0_i",
+      "attn0_w",
+      "moe0_ids",
+      "moe0_w",
+      "moe0_sg",
+      "moe0_router",
+      "attn1_i",
+      "attn1_w",
+      "moe1_ids",
+      "moe1_w",
+      "moe1_sg",
+      "moe1_router",
+      "attn2_i",
+      "attn2_w",
+      "moe2_ids",
+      "moe2_w",
+      "moe2_sg",
+      "moe2_router",
+      "attn3_i",
+      "attn3_w",
+      "moe3_ids",
+      "moe3_w",
+      "moe3_sg",
+      "moe3_router",
+      "attn4_i",
+      "attn4_w",
+      "moe4_ids",
+      "moe4_w",
+      "moe4_sg",
+      "moe4_router",
+      "attn5_i",
+      "attn5_w",
+      "moe5_ids",
+      "moe5_w",
+      "moe5_sg",
+      "moe5_router",
+      "attn6_i",
+      "attn6_w",
+      "moe6_ids",
+      "moe6_w",
+      "moe6_sg",
+      "moe6_router",
+      "attn7_i",
+      "attn7_w",
+      "moe7_ids",
+      "moe7_w",
+      "moe7_sg",
+      "moe7_router",
+      "attn8_i",
+      "attn8_w",
+      "moe8_ids",
+      "moe8_w",
+      "moe8_sg",
+      "moe8_router",
+      "attn9_i",
+      "attn9_w",
+      "moe9_ids",
+      "moe9_w",
+      "moe9_sg",
+      "moe9_router",
+      "attn10_i",
+      "attn10_w",
+      "moe10_ids",
+      "moe10_w",
+      "moe10_sg",
+      "moe10_router",
+      "attn11_i",
+      "attn11_w",
+      "moe11_ids",
+      "moe11_w",
+      "moe11_sg",
+      "moe11_router",
+      "attn12_i",
+      "attn12_w",
+      "moe12_ids",
+      "moe12_w",
+      "moe12_sg",
+      "moe12_router",
+      "attn13_i",
+      "attn13_w",
+      "moe13_ids",
+      "moe13_w",
+      "moe13_sg",
+      "moe13_router",
+      "attn14_i",
+      "attn14_w",
+      "moe14_ids",
+      "moe14_w",
+      "moe14_sg",
+      "moe14_router",
+      "attn15_i",
+      "attn15_w",
+      "moe15_ids",
+      "moe15_w",
+      "moe15_sg",
+      "moe15_router",
+      "attn16_i",
+      "attn16_w",
+      "moe16_ids",
+      "moe16_w",
+      "moe16_sg",
+      "moe16_router",
+      "attn17_i",
+      "attn17_w",
+      "moe17_ids",
+      "moe17_w",
+      "moe17_sg",
+      "moe17_router",
+      "attn18_i",
+      "attn18_w",
+      "moe18_ids",
+      "moe18_w",
+      "moe18_sg",
+      "moe18_router",
+      "attn19_i",
+      "attn19_w",
+      "moe19_ids",
+      "moe19_w",
+      "moe19_sg",
+      "moe19_router",
+      "attn20_i",
+      "attn20_w",
+      "moe20_ids",
+      "moe20_w",
+      "moe20_sg",
+      "moe20_router",
+      "attn21_i",
+      "attn21_w",
+      "moe21_ids",
+      "moe21_w",
+      "moe21_sg",
+      "moe21_router",
+      "attn22_i",
+      "attn22_w",
+      "moe22_ids",
+      "moe22_w",
+      "moe22_sg",
+      "moe22_router",
+      "attn23_i",
+      "attn23_w",
+      "moe23_ids",
+      "moe23_w",
+      "moe23_sg",
+      "moe23_router",
+      "attn24_i",
+      "attn24_w",
+      "moe24_ids",
+      "moe24_w",
+      "moe24_sg",
+      "moe24_router",
+      "attn25_i",
+      "attn25_w",
+      "moe25_ids",
+      "moe25_w",
+      "moe25_sg",
+      "moe25_router",
+      "attn26_i",
+      "attn26_w",
+      "moe26_ids",
+      "moe26_w",
+      "moe26_sg",
+      "moe26_router",
+      "attn27_i",
+      "attn27_w",
+      "moe27_ids",
+      "moe27_w",
+      "moe27_sg",
+      "moe27_router",
+      "attn28_i",
+      "attn28_w",
+      "moe28_ids",
+      "moe28_w",
+      "moe28_sg",
+      "moe28_router",
+      "attn29_i",
+      "attn29_w",
+      "moe29_ids",
+      "moe29_w",
+      "moe29_sg",
+      "moe29_router",
+      "resid",
+      "a_vec",
+      "m_vec",
+      "a_div",
+      "m_div",
+      "act",
+      "heads",
+      "attn_norm",
+      "mlp_norm",
+      "final_rms"
+    ]
+  },
+  "rss_after_tc_release_mb": 3324.66,
+  "llama_cpp_parity_ref": {
+    "next_tok": 9079,
+    "next_piece": " Paris",
+    "raw_cp": [
+      {
+        "id": 9079,
+        "token": " Paris",
+        "bytes": [
+          32,
+          80,
+          97,
+          114,
+          105,
+          115
+        ],
+        "logprob": -1.2018660306930542,
+        "top_logprobs": [
+          {
+            "id": 9079,
+            "token": " Paris",
+            "bytes": [
+              32,
+              80,
+              97,
+              114,
+              105,
+              115
+            ],
+            "logprob": -1.2018660306930542
+          },
+          {
+            "id": 506,
+            "token": " the",
+            "bytes": [
+              32,
+              116,
+              104,
+              101
+            ],
+            "logprob": -1.4273375272750854
+          },
+          {
+            "id": 236761,
+            "token": ".",
+            "bytes": [
+              46
+            ],
+            "logprob": -2.8059937953948975
+          },
+          {
+            "id": 496,
+            "token": " a",
+            "bytes": [
+              32,
+              97
+            ],
+            "logprob": -3.5313050746917725
+          },
+          {
+            "id": 107,
+            "token": "\n",
+            "bytes": [
+              10
+            ],
+            "logprob": -3.960988759994507
+          },
+          {
+            "id": 5596,
+            "token": " ability",
+            "bytes": [
+              32,
+              97,
+              98,
+              105,
+              108,
+              105,
+              116,
+              121
+            ],
+            "logprob": -4.494829177856445
+          },
+          {
+            "id": 3198,
+            "token": " least",
+            "bytes": [
+              32,
+              108,
+              101,
+              97,
+              115,
+              116
+            ],
+            "logprob": -4.708892822265625
+          },
+          {
+            "id": 236764,
+            "token": ",",
+            "bytes": [
+              44
+            ],
+            "logprob": -4.721490859985352
+          },
+          {
+            "id": 528,
+            "token": " in",
+            "bytes": [
+              32,
+              105,
+              110
+            ],
+            "logprob": -4.9103546142578125
+          },
+          {
+            "id": 569,
+            "token": " de",
+            "bytes": [
+              32,
+              100,
+              101
+            ],
+            "logprob": -5.249090194702148
+          }
+        ]
+      }
+    ]
+  },
+  "parity_vs_llama_cpp_fp32_inputs": {
+    "match_top1": true,
+    "cpp_in_tc_top5": true,
+    "tc_top1": 9079,
+    "tc_top1_piece": " Paris",
+    "cpp_top1": 9079,
+    "cpp_top1_piece": " Paris",
+    "top_logprob_diffs": [
+      {
+        "id": 9079,
+        "piece": " Paris",
+        "tc_lp": -1.1992,
+        "cpp_lp": -1.2019,
+        "abs_diff": 0.0026
+      },
+      {
+        "id": 506,
+        "piece": " the",
+        "tc_lp": -1.4191,
+        "cpp_lp": -1.4273,
+        "abs_diff": 0.0082
+      },
+      {
+        "id": 236761,
+        "piece": ".",
+        "tc_lp": -2.6625,
+        "cpp_lp": -2.806,
+        "abs_diff": 0.1434
+      },
+      {
+        "id": 496,
+        "piece": " a",
+        "tc_lp": -3.5292,
+        "cpp_lp": -3.5313,
+        "abs_diff": 0.0021
+      },
+      {
+        "id": 107,
+        "piece": "\n",
+        "tc_lp": -3.989,
+        "cpp_lp": -3.961,
+        "abs_diff": 0.028
+      }
+    ]
+  },
+  "parity_vs_llama_cpp_q8_cpu_dot": {
+    "match_top1": true,
+    "cpp_in_tc_top5": true,
+    "tc_top1": 9079,
+    "tc_top1_piece": " Paris",
+    "cpp_top1": 9079,
+    "cpp_top1_piece": " Paris",
+    "top_logprob_diffs": [
+      {
+        "id": 9079,
+        "piece": " Paris",
+        "tc_lp": -1.1992,
+        "cpp_lp": -1.2019,
+        "abs_diff": 0.0026
+      },
+      {
+        "id": 506,
+        "piece": " the",
+        "tc_lp": -1.4191,
+        "cpp_lp": -1.4273,
+        "abs_diff": 0.0082
+      },
+      {
+        "id": 236761,
+        "piece": ".",
+        "tc_lp": -2.6625,
+        "cpp_lp": -2.806,
+        "abs_diff": 0.1434
+      },
+      {
+        "id": 496,
+        "piece": " a",
+        "tc_lp": -3.5292,
+        "cpp_lp": -3.5313,
+        "abs_diff": 0.0021
+      },
+      {
+        "id": 107,
+        "piece": "\n",
+        "tc_lp": -3.989,
+        "cpp_lp": -3.961,
+        "abs_diff": 0.028
+      }
+    ]
+  },
+  "elapsed_s": 135.13,
+  "findings": [
+    {
+      "check": "study_core_overview",
+      "status": "PASS",
+      "detail": "dt=1.73s rss=337.62MB preview={'path': '/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf', 'parts': ['gemma-4-"
+    },
+    {
+      "check": "study_core_pipeline",
+      "status": "PASS",
+      "detail": "dt=0.02s rss=338.01MB preview={'architecture': 'gemma4', 'name': 'Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized', 'n_layers': 30, 'hidden': 2816, 'vocab': 262144, 'pre':"
+    },
+    {
+      "check": "study_core_tokenize_hi",
+      "status": "PASS",
+      "detail": "dt=0.33s rss=484.4MB preview={'ids': [9259, 1902, 236888, 173040, 236743, 236778, 236862, 236778, 236784, 236812], 'tokens': [{'id': 9259, 'text': 'Hello', 'special': Fa"
+    },
+    {
+      "check": "study_core_film_input",
+      "status": "PASS",
+      "detail": "dt=0.0s rss=484.4MB preview={'tokens': [{'id': 2, 'text': '<bos>', 'control': True}, {'id': 818, 'text': 'The', 'control': False}, {'id': 5279, 'text': ' capital', 'con"
+    },
+    {
+      "check": "study_peek_token_embd.weight",
+      "status": "PASS",
+      "detail": "keys=['name', 'shape', 'type', 'n', 'bytes', 'shard', 'offset', 'row', 'column', 'n_rows', 'n_cols', 'slice', 'values', 'stats', 'bits', 'how', 'group', 'role', 'explain'] shape=[262144, 2816]"
+    },
+    {
+      "check": "study_peek_blk.0.attn_q.weight",
+      "status": "PASS",
+      "detail": "keys=['name', 'shape', 'type', 'n', 'bytes', 'shard', 'offset', 'row', 'column', 'n_rows', 'n_cols', 'slice', 'values', 'stats', 'bits', 'how', 'group', 'role', 'explain'] shape=[4096, 2816]"
+    },
+    {
+      "check": "study_peek_blk.0.ffn_gate_inp.scale",
+      "status": "PASS",
+      "detail": "keys=['name', 'shape', 'type', 'n', 'bytes', 'shard', 'offset', 'row', 'column', 'n_rows', 'n_cols', 'slice', 'values', 'stats', 'bits', 'how', 'group', 'role', 'explain'] shape=[2816]"
+    },
+    {
+      "check": "study_peek_blk.0.ffn_gate_up_exps.weight",
+      "status": "PASS",
+      "detail": "keys=['name', 'shape', 'type', 'n', 'bytes', 'shard', 'offset', 'row', 'column', 'n_rows', 'n_cols', 'slice', 'values', 'stats', 'bits', 'how', 'group', 'role', 'explain'] shape=[128, 1408, 2816]"
+    },
+    {
+      "check": "study_peek_blk.29.layer_output_scale.weight",
+      "status": "PASS",
+      "detail": "keys=['name', 'shape', 'type', 'n', 'bytes', 'shard', 'offset', 'row', 'column', 'n_rows', 'n_cols', 'slice', 'values', 'stats', 'bits', 'how', 'group', 'role', 'explain'] shape=[1]"
+    },
+    {
+      "check": "fix_core_editable_mlp",
+      "status": "PASS",
+      "detail": "count=0 sample=[]"
+    },
+    {
+      "check": "fix_core_editable_attn",
+      "status": "PASS",
+      "detail": "count=0 sample=[]"
+    },
+    {
+      "check": "fix_target_L0_mlp",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L0_attn",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L5_mlp",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L5_attn",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L28_mlp",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L28_attn",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L29_mlp",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "fix_target_L29_attn",
+      "status": "INFO",
+      "detail": "refused: ValueError: In this architecture a layer's output reaches the answer through later mixing steps (Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet"
+    },
+    {
+      "check": "trace_fwd_fp32_inputs",
+      "status": "PASS",
+      "detail": "dt=59.9s rss=10683.71MB top3=[(9079, ' Paris', 21.5943), (506, ' the', 21.3744), (236761, '.', 20.131)]"
+    },
+    {
+      "check": "trace_fwd_q8_cpu_dot",
+      "status": "PASS",
+      "detail": "dt=48.1s rss=10683.98MB top3=[(9079, ' Paris', 21.5943), (506, ' the', 21.3744), (236761, '.', 20.131)]"
+    },
+    {
+      "check": "parity_vs_llama_cpp_fp32_inputs",
+      "status": "PASS",
+      "detail": {
+        "match_top1": true,
+        "cpp_in_tc_top5": true,
+        "tc_top1": 9079,
+        "tc_top1_piece": " Paris",
+        "cpp_top1": 9079,
+        "cpp_top1_piece": " Paris",
+        "top_logprob_diffs": [
+          {
+            "id": 9079,
+            "piece": " Paris",
+            "tc_lp": -1.1992,
+            "cpp_lp": -1.2019,
+            "abs_diff": 0.0026
+          },
+          {
+            "id": 506,
+            "piece": " the",
+            "tc_lp": -1.4191,
+            "cpp_lp": -1.4273,
+            "abs_diff": 0.0082
+          },
+          {
+            "id": 236761,
+            "piece": ".",
+            "tc_lp": -2.6625,
+            "cpp_lp": -2.806,
+            "abs_diff": 0.1434
+          },
+          {
+            "id": 496,
+            "piece": " a",
+            "tc_lp": -3.5292,
+            "cpp_lp": -3.5313,
+            "abs_diff": 0.0021
+          },
+          {
+            "id": 107,
+            "piece": "\n",
+            "tc_lp": -3.989,
+            "cpp_lp": -3.961,
+            "abs_diff": 0.028
+          }
+        ]
+      }
+    },
+    {
+      "check": "parity_vs_llama_cpp_q8_cpu_dot",
+      "status": "PASS",
+      "detail": {
+        "match_top1": true,
+        "cpp_in_tc_top5": true,
+        "tc_top1": 9079,
+        "tc_top1_piece": " Paris",
+        "cpp_top1": 9079,
+        "cpp_top1_piece": " Paris",
+        "top_logprob_diffs": [
+          {
+            "id": 9079,
+            "piece": " Paris",
+            "tc_lp": -1.1992,
+            "cpp_lp": -1.2019,
+            "abs_diff": 0.0026
+          },
+          {
+            "id": 506,
+            "piece": " the",
+            "tc_lp": -1.4191,
+            "cpp_lp": -1.4273,
+            "abs_diff": 0.0082
+          },
+          {
+            "id": 236761,
+            "piece": ".",
+            "tc_lp": -2.6625,
+            "cpp_lp": -2.806,
+            "abs_diff": 0.1434
+          },
+          {
+            "id": 496,
+            "piece": " a",
+            "tc_lp": -3.5292,
+            "cpp_lp": -3.5313,
+            "abs_diff": 0.0021
+          },
+          {
+            "id": 107,
+            "piece": "\n",
+            "tc_lp": -3.989,
+            "cpp_lp": -3.961,
+            "abs_diff": 0.028
+          }
+        ]
+      }
+    }
+  ]
+}

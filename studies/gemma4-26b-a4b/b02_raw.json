@@ -1,0 +1,518 @@
+{
+  "started_at": "2027-01-02T00:06:10+0530",
+  "tok_class": "Gemma4Tokenizer",
+  "tok_model": "gemma4",
+  "tok_pre": null,
+  "tok_vocab_len": 262144,
+  "bos_id": 2,
+  "eos_id": 1,
+  "add_bos": true,
+  "add_eos": null,
+  "chat_template_present": true,
+  "chat_template_len": 18680,
+  "chat_template_preview": "{#\n  Template: Google Gemma 4 Canonical Chat Template\n  Author: Google Gemma Engineering Team\n  Published: 2026-07-09\n  Context: Fixed tool-calling loops, turn closures, and thinking content-ordering.\n#}\n{%- macro format_parameters(properties, required, filter_keys=false) -%}\n    {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}\n    {%- set ns = namespace(found_first=false) -%}\n    {%- for key, value in properties | dictsort -%}\n        {%- set add_comma = false -%}\n        {%- if not filter_keys or key not in standard_keys -%}\n            {%- if ns.found_first %},{% endif -%}\n            {%- set ns.found_first = true -%}\n            {{ key }}:{\n            {%- if value['description'] -%}\n                description:<|\"|>{{ value['description'] }}<|\"|>\n                {%- set add_comma = true -%}\n            {%- endif -%}\n            {%- if value['type'] | upper == 'STRING' -%}\n                {%- if value['enum'] -%}\n                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}\n                    enum:{{ format_argument(value['enum']) }}\n                {%- endif -%}\n            {%- elif value['type'] | uppe",
+  "special_tokens": {
+    "<bos>": {
+      "id": 2,
+      "type": 3,
+      "is_stop": false
+    },
+    "<eos>": {
+      "id": 1,
+      "type": 3,
+      "is_stop": true
+    },
+    "<pad>": {
+      "id": 0,
+      "type": 3,
+      "is_stop": false
+    },
+    "<unk>": {
+      "id": 3,
+      "type": 3,
+      "is_stop": false
+    },
+    "<|turn>": {
+      "id": 105,
+      "type": 3,
+      "is_stop": false
+    },
+    "<turn|>": {
+      "id": 106,
+      "type": 3,
+      "is_stop": true
+    },
+    "<|channel>": {
+      "id": 100,
+      "type": 4,
+      "is_stop": false
+    },
+    "<channel|>": {
+      "id": 101,
+      "type": 4,
+      "is_stop": false
+    },
+    "<|tool_call>": {
+      "id": 48,
+      "type": 4,
+      "is_stop": false
+    },
+    "<tool_call|>": {
+      "id": 49,
+      "type": 4,
+      "is_stop": false
+    },
+    "<|tool_response>": {
+      "id": 50,
+      "type": 4,
+      "is_stop": true
+    },
+    "<|think|>": {
+      "id": 98,
+      "type": 3,
+      "is_stop": false
+    },
+    "<|image>": {
+      "id": 255999,
+      "type": 3,
+      "is_stop": false
+    },
+    "<image|>": {
+      "id": 258882,
+      "type": 3,
+      "is_stop": false
+    }
+  },
+  "test_core_stop_id": 1,
+  "llama_server_bin": "/home/arpit/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-avx2-2.91.0/llama-server",
+  "llama_server_start_s": 19.64,
+  "special_false_parity": {
+    "py": [
+      236820,
+      46757,
+      236813,
+      10979,
+      236820,
+      887,
+      111038
+    ],
+    "cpp": [
+      236820,
+      46757,
+      236813,
+      10979,
+      236820,
+      887,
+      111038
+    ],
+    "match": true
+  },
+  "add_special_hello": [
+    2,
+    9259
+  ],
+  "chat_template_cases": {
+    "simple_user": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    },
+    "with_system": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    },
+    "multi_turn": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    },
+    "empty_user": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    },
+    "trailing_assistant": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    },
+    "unknown_role": {
+      "ok": false,
+      "error": "TypeError: render_chat() got an unexpected keyword argument 'add_generation_prompt'"
+    }
+  },
+  "oob_decode_behavior": {
+    "-1": "returned '<unused6226>'",
+    "262144": "IndexError: list index out of range",
+    "262244": "IndexError: list index out of range"
+  },
+  "tok_speed": {
+    "chars": 10350,
+    "tokens": 2301,
+    "elapsed_ms": 26.28,
+    "tok_per_s": 87548.0
+  },
+  "surrogate_encode": "UnicodeEncodeError: 'utf-8' codec can't encode character '\\ud800' in position 0: surrogates not allowed",
+  "exact_matches": 33,
+  "total_cases": 33,
+  "mismatches": [],
+  "roundtrip_fails": [],
+  "cases": [
+    {
+      "case": "empty",
+      "len_chars": 0,
+      "py_len": 0,
+      "py_roundtrip_ok": true,
+      "cpp_len": 0,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "single_space",
+      "len_chars": 1,
+      "py_len": 1,
+      "py_roundtrip_ok": true,
+      "cpp_len": 1,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "multi_space",
+      "len_chars": 5,
+      "py_len": 1,
+      "py_roundtrip_ok": true,
+      "cpp_len": 1,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "leading_space",
+      "len_chars": 12,
+      "py_len": 2,
+      "py_roundtrip_ok": true,
+      "cpp_len": 2,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "trailing_space",
+      "len_chars": 12,
+      "py_len": 3,
+      "py_roundtrip_ok": true,
+      "cpp_len": 3,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "newline_single",
+      "len_chars": 1,
+      "py_len": 1,
+      "py_roundtrip_ok": true,
+      "cpp_len": 1,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "newline_multi",
+      "len_chars": 3,
+      "py_len": 1,
+      "py_roundtrip_ok": true,
+      "cpp_len": 1,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "crlf",
+      "len_chars": 21,
+      "py_len": 12,
+      "py_roundtrip_ok": true,
+      "cpp_len": 12,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "tabs",
+      "len_chars": 14,
+      "py_len": 5,
+      "py_roundtrip_ok": true,
+      "cpp_len": 5,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "basic_en",
+      "len_chars": 31,
+      "py_len": 7,
+      "py_roundtrip_ok": true,
+      "cpp_len": 7,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "numbers_float",
+      "len_chars": 35,
+      "py_len": 34,
+      "py_roundtrip_ok": true,
+      "cpp_len": 34,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "arithmetic",
+      "len_chars": 28,
+      "py_len": 16,
+      "py_roundtrip_ok": true,
+      "cpp_len": 16,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "punctuation_spam",
+      "len_chars": 49,
+      "py_len": 23,
+      "py_roundtrip_ok": true,
+      "cpp_len": 23,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "python_code",
+      "len_chars": 74,
+      "py_len": 32,
+      "py_roundtrip_ok": true,
+      "cpp_len": 32,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "json_snippet",
+      "len_chars": 55,
+      "py_len": 25,
+      "py_roundtrip_ok": true,
+      "cpp_len": 25,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "sql_snippet",
+      "len_chars": 66,
+      "py_len": 23,
+      "py_roundtrip_ok": true,
+      "cpp_len": 23,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "accented_eu",
+      "len_chars": 49,
+      "py_len": 13,
+      "py_roundtrip_ok": true,
+      "cpp_len": 13,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "hindi_devanagari",
+      "len_chars": 57,
+      "py_len": 14,
+      "py_roundtrip_ok": true,
+      "cpp_len": 14,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "japanese_cjk",
+      "len_chars": 24,
+      "py_len": 16,
+      "py_roundtrip_ok": true,
+      "cpp_len": 16,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "chinese_simp",
+      "len_chars": 15,
+      "py_len": 8,
+      "py_roundtrip_ok": true,
+      "cpp_len": 8,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "korean",
+      "len_chars": 17,
+      "py_len": 6,
+      "py_roundtrip_ok": true,
+      "cpp_len": 6,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "arabic_rtl",
+      "len_chars": 30,
+      "py_len": 10,
+      "py_roundtrip_ok": true,
+      "cpp_len": 10,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "emoji_zwj",
+      "len_chars": 25,
+      "py_len": 19,
+      "py_roundtrip_ok": true,
+      "cpp_len": 19,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "math_symbols",
+      "len_chars": 39,
+      "py_len": 28,
+      "py_roundtrip_ok": true,
+      "cpp_len": 28,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "rare_bytes",
+      "len_chars": 8,
+      "py_len": 8,
+      "py_roundtrip_ok": true,
+      "cpp_len": 8,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "special_inline",
+      "len_chars": 33,
+      "py_len": 11,
+      "py_roundtrip_ok": true,
+      "cpp_len": 11,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "gemma4_turns",
+      "len_chars": 56,
+      "py_len": 15,
+      "py_roundtrip_ok": true,
+      "cpp_len": 15,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "thinking_tags",
+      "len_chars": 64,
+      "py_len": 21,
+      "py_roundtrip_ok": true,
+      "cpp_len": 21,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "repeated_char",
+      "len_chars": 500,
+      "py_len": 63,
+      "py_roundtrip_ok": true,
+      "cpp_len": 63,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "huge_10k_ascii",
+      "len_chars": 10350,
+      "py_len": 2301,
+      "py_roundtrip_ok": true,
+      "cpp_len": 2301,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "url_email",
+      "len_chars": 63,
+      "py_len": 30,
+      "py_roundtrip_ok": true,
+      "cpp_len": 30,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "markdown_table",
+      "len_chars": 42,
+      "py_len": 21,
+      "py_roundtrip_ok": true,
+      "cpp_len": 21,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    },
+    {
+      "case": "mixed_script",
+      "len_chars": 44,
+      "py_len": 15,
+      "py_roundtrip_ok": true,
+      "cpp_len": 15,
+      "cpp_roundtrip_ok": true,
+      "exact_match": true
+    }
+  ],
+  "elapsed_s": 33.96,
+  "findings": [
+    {
+      "check": "tok_specials_and_stop",
+      "status": "PASS",
+      "detail": "test_core_stop_id=1, found=['<bos>', '<eos>', '<pad>', '<unk>', '<|turn>', '<turn|>', '<|channel>', '<channel|>', '<|tool_call>', '<tool_call|>', '<|tool_response>', '<|think|>', '<|image>', '<image|>']"
+    },
+    {
+      "check": "tok_special_false_parity",
+      "status": "PASS",
+      "detail": {
+        "py": [
+          236820,
+          46757,
+          236813,
+          10979,
+          236820,
+          887,
+          111038
+        ],
+        "cpp": [
+          236820,
+          46757,
+          236813,
+          10979,
+          236820,
+          887,
+          111038
+        ],
+        "match": true
+      }
+    },
+    {
+      "check": "tok_add_special_bos",
+      "status": "PASS",
+      "detail": "ids=[2, 9259], bos_id=2"
+    },
+    {
+      "check": "chat_template_render",
+      "status": "WARN",
+      "detail": "rendered=0/6, tok_exact_match=0/0"
+    },
+    {
+      "check": "tok_speed_10k",
+      "status": "PASS",
+      "detail": {
+        "chars": 10350,
+        "tokens": 2301,
+        "elapsed_ms": 26.28,
+        "tok_per_s": 87548.0
+      }
+    },
+    {
+      "check": "tok_exact_parity_vs_llama_cpp",
+      "status": "PASS",
+      "detail": "33/33 exact matches; mismatches=[]"
+    },
+    {
+      "check": "tok_py_roundtrip",
+      "status": "PASS",
+      "detail": "fails=[]"
+    }
+  ]
+}

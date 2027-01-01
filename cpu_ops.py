@@ -40,10 +40,17 @@ def _default_threads(M: int = 1, N: int = 1, K: int = 1) -> int:
     if M * N * K < 262_144:
         return 1
     cpus = int(os.cpu_count() or 4)
-    return max(2, min(10, cpus - 2 if cpus > 4 else cpus))
+    hw_cap = max(2, min(10, cpus - 2 if cpus > 4 else cpus))
+    if TORCH_OK:
+        try:
+            hw_cap = min(hw_cap, max(1, int(torch.get_num_threads())))
+        except Exception:
+            pass
+    return hw_cap
 
 
 def _build_or_load() -> ctypes.CDLL | None:
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     global _LIB, _HAS_AVXVNNI, _INIT_DONE, _INIT_ERROR
     if _INIT_DONE:
         return _LIB

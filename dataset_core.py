@@ -298,6 +298,21 @@ def augment_knowledge_examples(
                 grade_item=None,
                 row_idx=ex.row_idx,
             ))
+        if factor >= 4 and (is_short or len(a_clean) <= 80):
+            # Variant C: concise entity-first direct Q&A (places key entity/number at assistant token 0)
+            q_conc = f"Answer concisely: {q_clean}"
+            out.append(CanonicalExample(
+                ex_id=f"{ex.ex_id}:direct",
+                source_id=ex.source_id,
+                category=ex.category,
+                kind="qa",
+                messages=[*sys_msgs, {"role": "user", "content": q_conc}, {"role": "assistant", "content": a_clean}],
+                question=q_conc,
+                answer=a_clean,
+                text="",
+                grade_item=None,
+                row_idx=ex.row_idx,
+            ))
     rng_sh = np.random.default_rng(int(seed) + 17)
     perm = rng_sh.permutation(len(out))
     return [out[int(i)] for i in perm]

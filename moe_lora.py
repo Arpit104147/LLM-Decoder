@@ -152,13 +152,14 @@ def train_moe_lora(
         layer = model.layers[L]
         for sub in layer.modules():
             if isinstance(sub, lrc.QuantizedBaseLinear) and sub.gguf_name.startswith(f"blk.{L}."):
-                sub.attach_lora(cfg.rank, cfg.lora_alpha, use_rslora=cfg.use_rslora)
+                sub.attach_lora(cfg.rank, cfg.lora_alpha, use_rslora=cfg.use_rslora, init_mode=cfg.init_mode)
                 params_a.append(sub.lora_a)  # type: ignore[arg-type]
                 params_b.append(sub.lora_b)  # type: ignore[arg-type]
                 q_attached.append((sub.gguf_name, sub))
         if isinstance(layer.mlp, uarch._UniversalMoEFFN) and L in hot_map:
             hot = hot_map[L]
-            for bank in (layer.mlp.gate_exps, layer.mlp.up_exps, layer.mlp.down_exps):
+            moe_banks = [getattr(layer.mlp, nm) for nm in ("gate_exps", "up_exps", "gate_up_exps", "down_exps") if getattr(layer.mlp, nm, None) is not None]
+            for bank in moe_banks:
                 bank.attach_expert_lora(hot, cfg.rank, cfg.lora_alpha, use_rslora=cfg.use_rslora)
                 for e in hot:
                     k = str(e)
@@ -174,23 +175,45 @@ def train_moe_lora(
 
     model.train()
     history = []
+    # Capture lightweight Rho-1 soft token weights & AWQ RMS for Tier-2 MoE models
+    moe_tok_w: list[list[float]] | None = None
+    if cfg.rho1_keep_ratio < 0.999 and train_enc:
+        try:
+            moe_tok_w = lrc._compute_rho1_weights(
+                model, spec, [("data", r[0], r[1]) for r in train_enc], device,
+                keep_ratio=cfg.rho1_keep_ratio, floor=cfg.rho1_floor, first_trainable_layer=first_l,
+            )
+        except Exception:
+            moe_tok_w = None
+
     for ep in range(cfg.epochs):
         for i, (ids, lbls) in enumerate(train_enc):
             x = torch.tensor([ids], dtype=torch.long, device=device)
             y = torch.tensor([lbls], dtype=torch.long, device=device)
+            tw = torch.tensor([moe_tok_w[i]], dtype=torch.float32, device=device) if moe_tok_w is not None else None
             h = model.forward_hidden(x, first_trainable_layer=first_l)
-            loss, _, _ = lrc.masked_lm_head_loss(model, h, y, spec, z_loss_weight=cfg.z_loss_weight)
+            loss, _, _ = lrc.masked_lm_head_loss(model, h, y, spec, z_loss_weight=cfg.z_loss_weight, token_weights=tw)
             lv = float(loss.item())
             if math.isfinite(lv):
                 loss.backward()
+                if cfg.use_lora_pro and q_attached:
+                    lrc.apply_lora_pro_grads(q_attached)
                 torch.nn.utils.clip_grad_norm_(params_a + params_b, cfg.max_grad_norm)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
             history.append({"epoch": ep + 1, "step": len(history) + 1, "train_loss": round(lv, 4)})
 
-    # Save unified adapter + factored 3D expert computed patch
+    # Save unified adapter + factored 3D expert computed patch + AWQ calibration RMS
     adir = lrc.adapters_dir(ws) / cfg.name
     adir.mkdir(parents=True, exist_ok=True)
+    try:
+        lrc._collect_and_save_act_rms(
+            model, spec, q_attached, adir / "act_rms.npz",
+            [("data", r[0], r[1]) for r in train_enc[:16]], [], device,
+            first_trainable_layer=first_l,
+        )
+    except Exception:
+        pass
     raw_scale = float(cfg.lora_alpha) / (math.sqrt(float(cfg.rank)) if cfg.use_rslora else float(cfg.rank))
     total_entries = len(q_attached) + len(exp_attached)
     arrs: dict[str, Any] = {"format": np.array("lora_v1"), "n": np.array(total_entries)}

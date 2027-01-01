@@ -73,7 +73,7 @@ def _model_file(ws, which, log):
 
 class _Llama:
     """llama-server on a free port, CPU only, `par` slots."""
-    def __init__(self, model, ctx, par, log, extra=()):
+    def __init__(self, model, ctx, par, log, extra=(), no_repack="auto"):
         import socket
         import subprocess
         import tempfile
@@ -83,8 +83,17 @@ class _Llama:
         self.port = s.getsockname()[1]
         s.close()
         self.logf = tempfile.TemporaryFile()
+        extra_list = [str(x) for x in extra]
+        model_bytes = Path(model).stat().st_size if Path(model).is_file() else 0
+        has_lora = any(x == "--lora" or x.startswith("--lora=") for x in extra_list)
+        use_no_repack = (no_repack is True) or (no_repack == "auto" and core.should_no_repack(model_bytes, has_lora=has_lora))
+        if use_no_repack and "--no-repack" not in extra_list and "-nr" not in extra_list:
+            extra_list.append("--no-repack")
+        budget_b = core.effective_ram_budget_bytes()
+        if model_bytes > 0 and model_bytes > budget_b:
+            log(f"RAM warning: model ({model_bytes / 1e9:.1f} GB) exceeds current app RAM budget ({budget_b / 1e9:.1f} GB). Using --no-repack to minimize footprint.")
         self.p = subprocess.Popen([str(ic.find_llama_server()), "-m", str(model), "--port", str(self.port), "-c", str(ctx * par),
-                                   "-np", str(par), "-ngl", "0", "--device", "none", "--no-warmup", *map(str, extra)],
+                                   "-np", str(par), "-ngl", "0", "--device", "none", "--no-warmup", *extra_list],
                                   stdout=self.logf, stderr=self.logf, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         for _ in range(900):
             try:
@@ -125,7 +134,7 @@ class _Llama:
 
 
 def _stop_id(tok):
-    for name in ("<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "</s>"):
+    for name in ("<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<|endoftext|>", "</s>"):
         i = getattr(tok, "ids", {}).get(name)
         if i is not None and tok.is_stop(i):
             return int(i)

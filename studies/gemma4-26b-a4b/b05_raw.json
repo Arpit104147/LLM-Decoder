@@ -1,0 +1,473 @@
+{
+  "started_at": "2027-01-02T00:08:36+0530",
+  "cpu_ops_status": {
+    "has_native_cpu_kernels": true,
+    "has_avx_vnni": true,
+    "supported_quants": [
+      "Q4_0",
+      "Q4_K",
+      "Q6_K",
+      "Q8_0"
+    ],
+    "error": null
+  },
+  "kernel_2d_rows": [
+    {
+      "tensor": "token_embd.weight",
+      "quant": "Q6_K",
+      "out_f": 262144,
+      "in_f": 2816,
+      "M": 1,
+      "fwd_ms_native": 157.423,
+      "fwd_ms_fp32": 82.79,
+      "fwd_max_abs": 0.0,
+      "fwd_rel_err": 0.0,
+      "fwd_nan": false,
+      "bwd_ms_native": 768.474,
+      "bwd_rel_err": 8e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "token_embd.weight",
+      "quant": "Q6_K",
+      "out_f": 262144,
+      "in_f": 2816,
+      "M": 3,
+      "fwd_ms_native": 472.75,
+      "fwd_ms_fp32": 102.031,
+      "fwd_max_abs": 0.0,
+      "fwd_rel_err": 0.0,
+      "fwd_nan": false,
+      "bwd_ms_native": 1178.814,
+      "bwd_rel_err": 9e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "token_embd.weight",
+      "quant": "Q6_K",
+      "out_f": 262144,
+      "in_f": 2816,
+      "M": 7,
+      "fwd_ms_native": 1122.754,
+      "fwd_ms_fp32": 125.875,
+      "fwd_max_abs": 0.0,
+      "fwd_rel_err": 0.0,
+      "fwd_nan": false,
+      "bwd_ms_native": 1411.656,
+      "bwd_rel_err": 9e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "token_embd.weight",
+      "quant": "Q6_K",
+      "out_f": 262144,
+      "in_f": 2816,
+      "M": 32,
+      "fwd_ms_native": 4974.559,
+      "fwd_ms_fp32": 280.029,
+      "fwd_max_abs": 0.0,
+      "fwd_rel_err": 0.0,
+      "fwd_nan": false,
+      "bwd_ms_native": 5478.821,
+      "bwd_rel_err": 9e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "token_embd.weight",
+      "quant": "Q6_K",
+      "out_f": 262144,
+      "in_f": 2816,
+      "M": 64,
+      "fwd_ms_native": 9433.309,
+      "fwd_ms_fp32": 608.542,
+      "fwd_max_abs": 0.0,
+      "fwd_rel_err": 0.0,
+      "fwd_nan": false,
+      "bwd_ms_native": 10063.337,
+      "bwd_rel_err": 9e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_k.weight",
+      "quant": "Q4_0",
+      "out_f": 2048,
+      "in_f": 2816,
+      "M": 1,
+      "fwd_ms_native": 0.204,
+      "fwd_ms_fp32": 0.725,
+      "fwd_max_abs": 0.004656,
+      "fwd_rel_err": 0.005453,
+      "fwd_nan": false,
+      "bwd_ms_native": 1.115,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_k.weight",
+      "quant": "Q4_0",
+      "out_f": 2048,
+      "in_f": 2816,
+      "M": 3,
+      "fwd_ms_native": 0.475,
+      "fwd_ms_fp32": 0.842,
+      "fwd_max_abs": 0.006067,
+      "fwd_rel_err": 0.005388,
+      "fwd_nan": false,
+      "bwd_ms_native": 4.156,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_k.weight",
+      "quant": "Q4_0",
+      "out_f": 2048,
+      "in_f": 2816,
+      "M": 7,
+      "fwd_ms_native": 1.006,
+      "fwd_ms_fp32": 1.037,
+      "fwd_max_abs": 0.005663,
+      "fwd_rel_err": 0.005404,
+      "fwd_nan": false,
+      "bwd_ms_native": 3.12,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_k.weight",
+      "quant": "Q4_0",
+      "out_f": 2048,
+      "in_f": 2816,
+      "M": 32,
+      "fwd_ms_native": 3.893,
+      "fwd_ms_fp32": 2.225,
+      "fwd_max_abs": 0.006016,
+      "fwd_rel_err": 0.005328,
+      "fwd_nan": false,
+      "bwd_ms_native": 8.711,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_k.weight",
+      "quant": "Q4_0",
+      "out_f": 2048,
+      "in_f": 2816,
+      "M": 64,
+      "fwd_ms_native": 7.756,
+      "fwd_ms_fp32": 4.318,
+      "fwd_max_abs": 0.007377,
+      "fwd_rel_err": 0.005322,
+      "fwd_nan": false,
+      "bwd_ms_native": 19.229,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_output.weight",
+      "quant": "Q4_0",
+      "out_f": 2816,
+      "in_f": 4096,
+      "M": 1,
+      "fwd_ms_native": 0.582,
+      "fwd_ms_fp32": 1.984,
+      "fwd_max_abs": 0.004961,
+      "fwd_rel_err": 0.005474,
+      "fwd_nan": false,
+      "bwd_ms_native": 2.417,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_output.weight",
+      "quant": "Q4_0",
+      "out_f": 2816,
+      "in_f": 4096,
+      "M": 3,
+      "fwd_ms_native": 0.821,
+      "fwd_ms_fp32": 2.017,
+      "fwd_max_abs": 0.005106,
+      "fwd_rel_err": 0.00507,
+      "fwd_nan": false,
+      "bwd_ms_native": 5.502,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_output.weight",
+      "quant": "Q4_0",
+      "out_f": 2816,
+      "in_f": 4096,
+      "M": 7,
+      "fwd_ms_native": 1.81,
+      "fwd_ms_fp32": 2.483,
+      "fwd_max_abs": 0.006192,
+      "fwd_rel_err": 0.005356,
+      "fwd_nan": false,
+      "bwd_ms_native": 6.702,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_output.weight",
+      "quant": "Q4_0",
+      "out_f": 2816,
+      "in_f": 4096,
+      "M": 32,
+      "fwd_ms_native": 8.138,
+      "fwd_ms_fp32": 4.74,
+      "fwd_max_abs": 0.007868,
+      "fwd_rel_err": 0.005255,
+      "fwd_nan": false,
+      "bwd_ms_native": 17.25,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_output.weight",
+      "quant": "Q4_0",
+      "out_f": 2816,
+      "in_f": 4096,
+      "M": 64,
+      "fwd_ms_native": 12.369,
+      "fwd_ms_fp32": 11.76,
+      "fwd_max_abs": 0.013244,
+      "fwd_rel_err": 0.005325,
+      "fwd_nan": false,
+      "bwd_ms_native": 33.673,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_q.weight",
+      "quant": "Q4_0",
+      "out_f": 4096,
+      "in_f": 2816,
+      "M": 1,
+      "fwd_ms_native": 0.445,
+      "fwd_ms_fp32": 1.347,
+      "fwd_max_abs": 0.004767,
+      "fwd_rel_err": 0.005235,
+      "fwd_nan": false,
+      "bwd_ms_native": 2.09,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_q.weight",
+      "quant": "Q4_0",
+      "out_f": 4096,
+      "in_f": 2816,
+      "M": 3,
+      "fwd_ms_native": 0.744,
+      "fwd_ms_fp32": 1.684,
+      "fwd_max_abs": 0.00539,
+      "fwd_rel_err": 0.005456,
+      "fwd_nan": false,
+      "bwd_ms_native": 6.297,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_q.weight",
+      "quant": "Q4_0",
+      "out_f": 4096,
+      "in_f": 2816,
+      "M": 7,
+      "fwd_ms_native": 1.677,
+      "fwd_ms_fp32": 2.979,
+      "fwd_max_abs": 0.008735,
+      "fwd_rel_err": 0.005413,
+      "fwd_nan": false,
+      "bwd_ms_native": 7.106,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_q.weight",
+      "quant": "Q4_0",
+      "out_f": 4096,
+      "in_f": 2816,
+      "M": 32,
+      "fwd_ms_native": 6.822,
+      "fwd_ms_fp32": 4.033,
+      "fwd_max_abs": 0.012137,
+      "fwd_rel_err": 0.005338,
+      "fwd_nan": false,
+      "bwd_ms_native": 17.091,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    },
+    {
+      "tensor": "blk.0.attn_q.weight",
+      "quant": "Q4_0",
+      "out_f": 4096,
+      "in_f": 2816,
+      "M": 64,
+      "fwd_ms_native": 12.73,
+      "fwd_ms_fp32": 8.967,
+      "fwd_max_abs": 0.012435,
+      "fwd_rel_err": 0.005342,
+      "fwd_nan": false,
+      "bwd_ms_native": 32.735,
+      "bwd_rel_err": 1e-06,
+      "bwd_nan": false
+    }
+  ],
+  "kernel_moe_3d_rows": [
+    {
+      "tensor": "blk.0.ffn_down_exps.weight",
+      "quant": "Q4_0",
+      "expert": 0,
+      "shape": [
+        2816,
+        704
+      ],
+      "rel_err": 0.0053,
+      "nan": false
+    },
+    {
+      "tensor": "blk.0.ffn_down_exps.weight",
+      "quant": "Q4_0",
+      "expert": 64,
+      "shape": [
+        2816,
+        704
+      ],
+      "rel_err": 0.005262,
+      "nan": false
+    },
+    {
+      "tensor": "blk.0.ffn_down_exps.weight",
+      "quant": "Q4_0",
+      "expert": 127,
+      "shape": [
+        2816,
+        704
+      ],
+      "rel_err": 0.005348,
+      "nan": false
+    }
+  ],
+  "tested_quants_2d": {
+    "Q6_K": 1,
+    "Q4_0": 3
+  },
+  "real_vocab_shape": [
+    262144,
+    2816
+  ],
+  "real_emb_quant": "Q6_K",
+  "cce_262k": {
+    "V": 262144,
+    "D": 2816,
+    "T": 16,
+    "loss_diff": 1.9073486328125e-06,
+    "grad_diff": 1.1641532182693481e-08,
+    "dt_cce_s": 1.158,
+    "dt_kl_s": 1.314,
+    "rss_before_w_mb": 4298.53,
+    "rss_after_w_mb": 5707.02,
+    "rss_after_cce_mb": 5712.73,
+    "rss_pre_kl_mb": 5715.25,
+    "rss_post_kl_mb": 5715.69,
+    "kl_rss_delta_mb": 0.4
+  },
+  "elapsed_s": 79.75,
+  "findings": [
+    {
+      "check": "cpu_ops_native_loaded",
+      "status": "PASS",
+      "detail": {
+        "has_native_cpu_kernels": true,
+        "has_avx_vnni": true,
+        "supported_quants": [
+          "Q4_0",
+          "Q4_K",
+          "Q6_K",
+          "Q8_0"
+        ],
+        "error": null
+      }
+    },
+    {
+      "check": "kernel_Q6_K_token_embd.weight_M1",
+      "status": "PASS",
+      "detail": "shape=(262144,2816) fwd_rel=3.74e-07 bwd_rel=8.40e-06 nat=157.42ms ref=82.79ms"
+    },
+    {
+      "check": "kernel_Q6_K_token_embd.weight_M32",
+      "status": "PASS",
+      "detail": "shape=(262144,2816) fwd_rel=3.22e-07 bwd_rel=8.71e-06 nat=4974.56ms ref=280.03ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_k.weight_M1",
+      "status": "PASS",
+      "detail": "shape=(2048,2816) fwd_rel=5.45e-03 bwd_rel=8.21e-07 nat=0.20ms ref=0.72ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_k.weight_M32",
+      "status": "PASS",
+      "detail": "shape=(2048,2816) fwd_rel=5.33e-03 bwd_rel=7.90e-07 nat=3.89ms ref=2.22ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_output.weight_M1",
+      "status": "PASS",
+      "detail": "shape=(2816,4096) fwd_rel=5.47e-03 bwd_rel=9.63e-07 nat=0.58ms ref=1.98ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_output.weight_M32",
+      "status": "PASS",
+      "detail": "shape=(2816,4096) fwd_rel=5.26e-03 bwd_rel=9.32e-07 nat=8.14ms ref=4.74ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_q.weight_M1",
+      "status": "PASS",
+      "detail": "shape=(4096,2816) fwd_rel=5.23e-03 bwd_rel=1.15e-06 nat=0.44ms ref=1.35ms"
+    },
+    {
+      "check": "kernel_Q4_0_blk.0.attn_q.weight_M32",
+      "status": "PASS",
+      "detail": "shape=(4096,2816) fwd_rel=5.34e-03 bwd_rel=1.11e-06 nat=6.82ms ref=4.03ms"
+    },
+    {
+      "check": "moe_slice_blk.0.ffn_down_exps.weight_e0",
+      "status": "PASS",
+      "detail": "shape=(2816,704) q=Q4_0 rel=5.30e-03"
+    },
+    {
+      "check": "moe_slice_blk.0.ffn_down_exps.weight_e64",
+      "status": "PASS",
+      "detail": "shape=(2816,704) q=Q4_0 rel=5.26e-03"
+    },
+    {
+      "check": "moe_slice_blk.0.ffn_down_exps.weight_e127",
+      "status": "PASS",
+      "detail": "shape=(2816,704) q=Q4_0 rel=5.35e-03"
+    },
+    {
+      "check": "cce_ignore_index_minus100_direct",
+      "status": "FAIL",
+      "detail": "CRASH on standard ignore_index=-100: IndexError: index out of range in self (cce_loss.py:48 w.index_select(0, targets))"
+    },
+    {
+      "check": "cce_262k_parity",
+      "status": "PASS",
+      "detail": "V=262144 D=2816 loss_diff=1.91e-06 grad_max_diff=1.16e-08 dt=1.16s rss_base=5707.02MB rss_after=5712.73MB"
+    },
+    {
+      "check": "cce_empty_targets_edge",
+      "status": "PASS",
+      "detail": "loss=0.0"
+    },
+    {
+      "check": "cce_softcap_max_vocab_edge",
+      "status": "PASS",
+      "detail": "loss_diff=9.54e-07 grad_diff=7.45e-09"
+    },
+    {
+      "check": "cce_sparse_kl_262k",
+      "status": "PASS",
+      "detail": "kl=10.0186 dt=1.31s rss_pre=5715.25MB rss_post=5715.69MB delta=0.4MB"
+    }
+  ]
+}

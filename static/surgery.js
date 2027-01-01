@@ -45,8 +45,12 @@
       prefix_cache_mb: 192,
       init_mode: "standard",
       use_lora_pro: false,
+      rho1_keep_ratio: 0.55,
+      rho1_floor: 0.25,
+      use_alpha_edit_nullspace: false,
       qat_ste_ratio: 0.0,
     },
+    mem: { mode: "auto", limit_gb: null, no_repack: "auto", total_gb: 0, avail_gb: 0, effective_budget_gb: 0 },
     mergePrecision: "smart",
     verifyReport: null,
     surg: {
@@ -226,6 +230,34 @@
     const rec = SG.recommendation;
 
     root.innerHTML = `
+      <!-- APP RAM BUDGET BAR -->
+      <div class="card" style="padding:10px 14px;margin-bottom:10px">
+        <div class="sg-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <div class="small">
+            <b>App RAM Budget</b> ·
+            <span class="muted">${SG.mem.total_gb ? `Free ${SG.mem.avail_gb} / ${SG.mem.total_gb} GB · Active limit: <b>${SG.mem.mode === "auto" ? `Auto (${SG.mem.effective_budget_gb} GB)` : `${SG.mem.limit_gb} GB`}</b>` : "Loading…"}</span>
+          </div>
+          <div class="sg-row" style="gap:8px">
+            <label class="small">RAM Limit
+              <select id="sgMemPreset">
+                <option value="auto" ${SG.mem.mode === "auto" ? "selected" : ""}>Auto (Chrome-safe)</option>
+                ${[8, 12, 16, 20, 24].map(g => `<option value="${g}" ${SG.mem.mode === "manual" && Math.round(SG.mem.limit_gb || 0) === g ? "selected" : ""}>${g} GB</option>`).join("")}
+                <option value="custom" ${SG.mem.mode === "manual" && ![8, 12, 16, 20, 24].includes(Math.round(SG.mem.limit_gb || 0)) ? "selected" : ""}>Custom…</option>
+              </select>
+            </label>
+            <input id="sgMemCustom" type="number" min="2" max="512" step="0.5" value="${SG.mem.limit_gb || 16}" class="${SG.mem.mode === "manual" && ![8, 12, 16, 20, 24].includes(Math.round(SG.mem.limit_gb || 0)) ? "" : "hidden"}" style="width:66px" placeholder="GB">
+            <label class="small">Big-Model Low-RAM (--no-repack)
+              <select id="sgNoRepack">
+                <option value="auto" ${SG.mem.no_repack === "auto" ? "selected" : ""}>Auto</option>
+                <option value="on" ${SG.mem.no_repack === "on" ? "selected" : ""}>Always On</option>
+                <option value="off" ${SG.mem.no_repack === "off" ? "selected" : ""}>Off</option>
+              </select>
+            </label>
+            <button class="sm" id="sgMemSaveBtn">Save RAM</button>
+          </div>
+        </div>
+      </div>
+
       <!-- STEP 1: DATASETS -->
       <div class="card">
         <div class="sg-head">
@@ -413,6 +445,7 @@
           <div class="sg-row" style="margin-top:8px">
             <label class="small" title="Automatically preserves general language fluency & unrelated knowledge using self-distilled top-32 KL anchoring"><input type="checkbox" id="sgProtectNorm" ${SG.lora.protect_normal ? "checked" : ""}> Protect normal behavior (anti-forgetting)</label>
             <label class="small" title="Adds conversational paraphrases & mid-chat recall variants on training items only"><input type="checkbox" id="sgNatKnow" ${SG.lora.natural_knowledge ? "checked" : ""}> Natural knowledge expansion (Q&amp;A)</label>
+            <label class="small" title="Rho-1 soft token weighting: focuses gradient capacity on surprising facts/digits while preserving natural syntax"><input type="checkbox" id="sgRho1" ${SG.lora.rho1_keep_ratio < 0.99 ? "checked" : ""}> Focus on key facts (Rho-1)</label>
           </div>
           <p class="sg-help">Uses <b>LoRA+</b>, <b>rsLoRA</b>, <b>NEFTune</b>, frozen-prefix acceleration &amp; anti-forgetting KL anchoring automatically so the model learns naturally and behaves like a native checkpoint.</p>
           <details class="sg-adv">
@@ -448,9 +481,11 @@
                 <select id="sgInitMode">
                   <option value="standard" ${SG.lora.init_mode === "standard" ? "selected" : ""}>Standard</option>
                   <option value="pissa" ${SG.lora.init_mode === "pissa" ? "selected" : ""}>PiSSA (SVD)</option>
+                  <option value="milora" ${SG.lora.init_mode === "milora" ? "selected" : ""}>MiLoRA (Minor Subspace)</option>
                 </select>
               </label>
               <label class="small"><input type="checkbox" id="sgLoraPro" ${SG.lora.use_lora_pro ? "checked" : ""}> LoRA-Pro (Sylvester)</label>
+              <label class="small"><input type="checkbox" id="sgAlphaEdit" ${SG.lora.use_alpha_edit_nullspace ? "checked" : ""}> AlphaEdit null-space</label>
               <label class="small"><input type="checkbox" id="sgRslora" ${SG.lora.use_rslora ? "checked" : ""}> rsLoRA scaling</label>
               <label class="small"><input type="checkbox" id="sgDora" ${SG.lora.use_dora ? "checked" : ""}> DoRA (magnitude + direction)</label>
               ${ALL_MODS.map(m => `<label class="small"><input type="checkbox" data-mod="${m}" ${SG.lora.target_modules.includes(m) ? "checked" : ""}> ${m}</label>`).join("")}
@@ -756,6 +791,22 @@
     syncField("sgKlMax", SG.lora, "kl_max_weight", true);
     syncField("sgInitMode", SG.lora, "init_mode");
     if (el("sgLoraPro")) el("sgLoraPro").onchange = e => SG.lora.use_lora_pro = e.target.checked;
+    if (el("sgAlphaEdit")) el("sgAlphaEdit").onchange = e => SG.lora.use_alpha_edit_nullspace = e.target.checked;
+    if (el("sgRho1")) el("sgRho1").onchange = e => { SG.lora.rho1_keep_ratio = e.target.checked ? 0.55 : 1.0; };
+    if (el("sgMemPreset")) el("sgMemPreset").onchange = e => {
+      if (el("sgMemCustom")) el("sgMemCustom").classList.toggle("hidden", e.target.value !== "custom");
+    };
+    if (el("sgMemSaveBtn")) el("sgMemSaveBtn").onclick = async () => {
+      try {
+        const pv = el("sgMemPreset")?.value || "auto";
+        const nr = el("sgNoRepack")?.value || "auto";
+        const payload = pv === "auto" ? { mode: "auto", limit_gb: null, no_repack: nr }
+          : { mode: "manual", limit_gb: Number(pv === "custom" ? (el("sgMemCustom")?.value || 16) : pv), no_repack: nr };
+        SG.mem = await api("POST", "/api/settings/memory", payload);
+        toast(`RAM budget saved: ${SG.mem.mode === "auto" ? `Auto (${SG.mem.effective_budget_gb} GB)` : `${SG.mem.limit_gb} GB`}`);
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
     syncField("sgZLoss", SG.lora, "z_loss_weight", true);
     syncField("sgEarlyLoss", SG.lora, "early_stop_loss", true);
     syncField("sgPrefCache", SG.lora, "prefix_cache_mb", true);
@@ -898,6 +949,7 @@
       SG.lastSurgical = null;
       SG.history = [];
     }
+    try { SG.mem = await api("GET", "/api/settings/memory"); } catch (_) {}
     await refreshSaved();
     render();
   };

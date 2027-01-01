@@ -1,0 +1,156 @@
+{
+  "started_at": "2027-01-02T00:20:43+0530",
+  "mem_avail_start_gb": 26.23,
+  "alpha_edit_2816": {
+    "D": 2816,
+    "U_shape": [
+      2816,
+      128
+    ],
+    "U2_shape": [
+      2816,
+      128
+    ],
+    "proj_leak": 4.66285839006805e-16,
+    "delta_null_leak": 4.3936223762128913e-16,
+    "delta_shape": [
+      64,
+      2816
+    ],
+    "elapsed_s": 0.537
+  },
+  "shard_gemma4": {
+    "raw_docs": 502,
+    "kept_after_dedup": 131,
+    "packed_seqs": 4,
+    "sample_keys": [
+      "input_ids",
+      "labels",
+      "doc_ids",
+      "pos_ids"
+    ],
+    "elapsed_s": 0.05
+  },
+  "moe_3d_lora_log": [
+    "warning: no usable GPU found, --gpu-layers option will be ignored",
+    "warning: one possible reason is that llama.cpp was compiled without GPU support",
+    "warning: consult docs/build.md for compilation instructions",
+    "0.09.130.308 W llama_adapter_lora_init_impl: lora for 'blk.29.ffn_down_exps.weight' cannot use buft 'CPU_REPACK', fallback to CPU"
+  ],
+  "v1_chat_256": {
+    "content": "",
+    "reasoning_content": "*   Constraint 1: Say \"hello\".\n    *   Constraint 2: Use exactly 3 words.\n\n    *   \"Hello, how are?\" (Grammatically awkward)\n    *   \"Hello, how are you?\" (4 words)\n    *   \"Hello there, friend.\" (3 words)\n    *   \"Hello, dear friend.\" (3 words)\n    *   \"Hello, my friend.\" (3 words)\n    *   \"Hello, ",
+    "finish": "length"
+  },
+  "vision_red_256": {
+    "content": "Red",
+    "reasoning": "The user wants to know the single dominant color in the provided image.\nThe image is a solid red color.\nThe user requested a one-word reply.\n\n1.  **Analyze the image:** The image is a solid, uniform color.\n2.  **Identify the color:** The color is red.\n3.  **Format the response:** One word.\n\nResult: ",
+    "finish": "stop",
+    "hit": true
+  },
+  "vision_blue_256": {
+    "content": "Blue",
+    "reasoning": "The user wants to know the single dominant color in the provided image.\nThe image is a solid blue color.\nThe response should be one word.\n\n1.  **Analyze the image:** The image is a solid, uniform blue color.\n2.  **Identify the dominant color:** Blue.\n3.  **Format the response:** One word.\n\nResult: B",
+    "finish": "stop",
+    "hit": true
+  },
+  "v1_disable_thinking": {
+    "content": "19",
+    "reasoning": "",
+    "finish": "stop"
+  },
+  "elapsed_s": 190.77,
+  "findings": [
+    {
+      "check": "alpha_edit_real_dim_2816",
+      "status": "PASS",
+      "detail": {
+        "D": 2816,
+        "U_shape": [
+          2816,
+          128
+        ],
+        "U2_shape": [
+          2816,
+          128
+        ],
+        "proj_leak": 4.66285839006805e-16,
+        "delta_null_leak": 4.3936223762128913e-16,
+        "delta_shape": [
+          64,
+          2816
+        ],
+        "elapsed_s": 0.537
+      }
+    },
+    {
+      "check": "merge_core_4methods_g4_dim",
+      "status": "PASS",
+      "detail": "4 methods ok at (512,2816) in 0.31s"
+    },
+    {
+      "check": "shard_core_gemma4_tok",
+      "status": "PASS",
+      "detail": {
+        "raw_docs": 502,
+        "kept_after_dedup": 131,
+        "packed_seqs": 4,
+        "sample_keys": [
+          "input_ids",
+          "labels",
+          "doc_ids",
+          "pos_ids"
+        ],
+        "elapsed_s": 0.05
+      }
+    },
+    {
+      "check": "research_core_primitives",
+      "status": "PASS",
+      "detail": "eff_rank=5.242, gcm_keys=['categories', 'cosine_matrix']"
+    },
+    {
+      "check": "llama_gemma4_3d_moe_lora",
+      "status": "PASS",
+      "detail": "loaded 3D MoE LoRA on blk.29.ffn_down_exps.weight [128, 2816, 704]; tail=['warning: one possible reason is that llama.cpp was compiled without GPU support', 'warning: consult docs/build.md for compilation instructions', \"0.09.130.308 W llama_adapter_lora_init_impl: lora for 'blk.29.ffn_down_exps.weight' cannot use buft 'CPU_REPACK', fallback to CPU\"]"
+    },
+    {
+      "check": "openai_v1_chat_256",
+      "status": "WARN",
+      "detail": {
+        "content": "",
+        "reasoning_content": "*   Constraint 1: Say \"hello\".\n    *   Constraint 2: Use exactly 3 words.\n\n    *   \"Hello, how are?\" (Grammatically awkward)\n    *   \"Hello, how are you?\" (4 words)\n    *   \"Hello there, friend.\" (3 words)\n    *   \"Hello, dear friend.\" (3 words)\n    *   \"Hello, my friend.\" (3 words)\n    *   \"Hello, ",
+        "finish": "length"
+      }
+    },
+    {
+      "check": "vision_mmproj_red_256",
+      "status": "PASS",
+      "detail": {
+        "content": "Red",
+        "reasoning": "The user wants to know the single dominant color in the provided image.\nThe image is a solid red color.\nThe user requested a one-word reply.\n\n1.  **Analyze the image:** The image is a solid, uniform color.\n2.  **Identify the color:** The color is red.\n3.  **Format the response:** One word.\n\nResult: ",
+        "finish": "stop",
+        "hit": true
+      }
+    },
+    {
+      "check": "vision_mmproj_blue_256",
+      "status": "PASS",
+      "detail": {
+        "content": "Blue",
+        "reasoning": "The user wants to know the single dominant color in the provided image.\nThe image is a solid blue color.\nThe response should be one word.\n\n1.  **Analyze the image:** The image is a solid, uniform blue color.\n2.  **Identify the dominant color:** Blue.\n3.  **Format the response:** One word.\n\nResult: B",
+        "finish": "stop",
+        "hit": true
+      }
+    },
+    {
+      "check": "v1_disable_thinking_kwarg",
+      "status": "PASS",
+      "detail": {
+        "content": "19",
+        "reasoning": "",
+        "finish": "stop"
+      }
+    }
+  ]
+}

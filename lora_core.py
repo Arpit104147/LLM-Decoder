@@ -391,17 +391,40 @@ if TORCH_OK:
             self.lora_scale = float(alpha) / (math.sqrt(float(r)) if use_rslora else float(r))
             self.lora_a0 = None
             self.lora_b0 = None
-            if str(init_mode).lower() == "pissa":
+            mode_s = str(init_mode).lower()
+            if mode_s in ("pissa", "milora"):
                 with torch.no_grad():
                     W0 = self.cache.get(self.gguf_name, device or torch.device("cpu"), torch.float32,
                                         self.unpermute_args, self.fused_qkv_dims)
-                    q = min(r + 8, min(int(W0.shape[0]), int(W0.shape[1])))
-                    U, S, V = torch.svd_lowrank(W0, q=q, niter=2)
-                    r_eff = min(r, int(S.numel()))
-                    sq = S[:r_eff].clamp(min=0.0).sqrt()
+                    m_dim, n_dim = int(W0.shape[0]), int(W0.shape[1])
+                    min_dim = min(m_dim, n_dim)
+                    r_eff = min(r, min_dim)
+                    if mode_s == "pissa":
+                        q = min(r + 8, min_dim)
+                        U, S, V = torch.svd_lowrank(W0, q=q, niter=2)
+                        u_sel, s_sel, vt_sel = U[:, :r_eff], S[:r_eff].clamp(min=0.0), V[:, :r_eff].t()
+                    else:
+                        # MiLoRA-Fast: exact minor-SVD on small matrices; deflated top-64 residual SVD on large ones
+                        if min_dim <= 1536:
+                            U_f, S_f, Vh_f = torch.linalg.svd(W0, full_matrices=False)
+                            u_sel = U_f[:, -r_eff:]
+                            s_raw = S_f[-r_eff:].clamp(min=0.0)
+                            vt_sel = Vh_f[-r_eff:, :]
+                            med_s = float(S_f.median().item()) if S_f.numel() else 0.0
+                        else:
+                            p_dom = min(64, max(1, min_dim - r_eff))
+                            Ud, Sd, Vd = torch.svd_lowrank(W0, q=min(min_dim, p_dom + 8), niter=2)
+                            Ud, Sd, Vd = Ud[:, :p_dom], Sd[:p_dom], Vd[:, :p_dom]
+                            W_res = W0 - (Ud * Sd.unsqueeze(0)) @ Vd.t()
+                            Um, Sm, Vm = torch.svd_lowrank(W_res, q=min(min_dim, r_eff + 8), niter=2)
+                            u_sel, s_raw, vt_sel = Um[:, :r_eff], Sm[:r_eff].clamp(min=0.0), Vm[:, :r_eff].t()
+                            med_s = float(Sd[-1].item()) if Sd.numel() else 0.0
+                        # Spectral conditioning floor prevents vanishing step-0 gradients while subtracting B0 @ A0 preserves identity!
+                        s_sel = s_raw.clamp(min=0.05 * max(1e-6, med_s))
+                    sq = s_sel.sqrt()
                     inv_sc = 1.0 / math.sqrt(max(1e-12, self.lora_scale))
-                    b0 = (U[:, :r_eff] * sq.unsqueeze(0)) * inv_sc
-                    a0 = (V[:, :r_eff].t() * sq.unsqueeze(1)) * inv_sc
+                    b0 = (u_sel * sq.unsqueeze(0)) * inv_sc
+                    a0 = (vt_sel * sq.unsqueeze(1)) * inv_sc
                     if r_eff < r:
                         b_pad = torch.zeros((self.out_features, r), device=device, dtype=dtype)
                         a_pad = torch.zeros((r, self.in_features), device=device, dtype=dtype)
@@ -491,6 +514,8 @@ if TORCH_OK:
                 B = mod.lora_b.detach().float()
                 gA_raw = mod.lora_a.grad.detach().float()
                 gB_raw = mod.lora_b.grad.detach().float()
+                if float(gA_raw.norm().item()) < 1e-12 and float(gB_raw.norm().item()) < 1e-12:
+                    continue
                 s = float(mod.lora_scale)
                 inv_s2 = 1.0 / max(1e-12, s * s)
                 r = int(A.size(0))
@@ -576,20 +601,12 @@ if TORCH_OK:
 
 
 def auto_cache_budget_mb() -> int:
-    """Choose a lean LRU cache budget (~12% of available RAM, clamped [192, 1024] MB)."""
-    avail_bytes = 0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    avail_bytes = int(line.split()[1]) * 1024
-                    break
-    except Exception:
-        pass
-    if avail_bytes <= 0:
-        avail_bytes = int((core.total_ram() or 8e9) * 0.5)
-    mb = int(round((avail_bytes * 0.12) / (1024 * 1024)))
-    return max(192, min(1024, mb))
+    """Choose a lean LRU cache budget (~12% of the app's effective RAM budget, clamped [192, 2048] MB)."""
+    eff_bytes = core.effective_ram_budget_bytes()
+    eff_mb = eff_bytes / (1024 * 1024)
+    mb = int(round(eff_mb * 0.12))
+    hi = min(2048, max(256, int(round(eff_mb * 0.25))))
+    return max(192, min(hi, mb))
 
 
 _LOADED_BASE: dict[str, Any] = {"key": None, "bundle": None}
@@ -1040,6 +1057,7 @@ def masked_lm_head_loss(
     spec: cpt.PyTorchModelSpec,
     return_top1_miss: bool = False,
     z_loss_weight: float = 0.0,
+    token_weights: "torch.Tensor | None" = None,
 ) -> tuple["torch.Tensor", float | None, "torch.Tensor"]:
     """Run lm_head ONLY on supervised positions (shift_labels != -100) in RAM-bounded chunks."""
     shift_h = hidden[:, :-1, :].reshape(-1, hidden.size(-1))
@@ -1049,6 +1067,11 @@ def masked_lm_head_loss(
         return hidden.sum() * 0.0, None, shift_y.new_empty((0,))
     sel_h = shift_h[valid]
     sel_y = shift_y[valid]
+    sel_w: "torch.Tensor | None" = None
+    if token_weights is not None:
+        sw = token_weights[:, 1:].reshape(-1)[valid].to(device=sel_h.device, dtype=torch.float32)
+        if float(sw.sum().item()) > 1e-12:
+            sel_w = sw
     # Fast online vocab-tiled Apple Cut Cross-Entropy for large vocabs (>= 32K)
     if (
         not return_top1_miss
@@ -1060,6 +1083,7 @@ def masked_lm_head_loss(
         loss = cce.cut_cross_entropy(
             sel_h, model.lm_head.weight, sel_y,
             bias=getattr(model.lm_head, "bias", None),
+            weights=sel_w,
             logit_scale=float(spec.logit_scale),
             softcap=float(spec.final_logit_softcapping),
             z_loss_weight=float(z_loss_weight or 0.0),
@@ -1082,29 +1106,37 @@ def masked_lm_head_loss(
     if sel_h.size(0) <= chunk_rows:
         logits = _project(sel_h)
         lg_f = logits.float()
-        loss = F.cross_entropy(lg_f, sel_y)
+        per_tok = F.cross_entropy(lg_f, sel_y, reduction="none")
         if z_loss_weight and z_loss_weight > 0.0:
             lse = torch.logsumexp(lg_f, dim=-1)
-            loss = loss + float(z_loss_weight) * (lse * lse).mean()
+            per_tok = per_tok + float(z_loss_weight) * (lse * lse)
+        loss = (per_tok * sel_w).sum() / sel_w.sum().clamp(min=1e-12) if sel_w is not None else per_tok.mean()
         miss = float((logits.detach().argmax(dim=-1) != sel_y).float().mean().item()) if return_top1_miss else None
         return loss, miss, sel_y
 
     total_loss = sel_h.new_zeros(())
+    total_w = 0.0
     total_n = int(sel_h.size(0))
     wrong = 0
     for i0 in range(0, total_n, chunk_rows):
         ch_y = sel_y[i0: i0 + chunk_rows]
         logits = _project(sel_h[i0: i0 + chunk_rows])
         lg_f = logits.float()
-        ch_loss = F.cross_entropy(lg_f, ch_y, reduction="sum")
+        per_tok = F.cross_entropy(lg_f, ch_y, reduction="none")
         if z_loss_weight and z_loss_weight > 0.0:
             lse = torch.logsumexp(lg_f, dim=-1)
-            ch_loss = ch_loss + float(z_loss_weight) * (lse * lse).sum()
-        total_loss = total_loss + ch_loss
+            per_tok = per_tok + float(z_loss_weight) * (lse * lse)
+        if sel_w is not None:
+            ch_w = sel_w[i0: i0 + chunk_rows]
+            total_loss = total_loss + (per_tok * ch_w).sum()
+            total_w += float(ch_w.sum().item())
+        else:
+            total_loss = total_loss + per_tok.sum()
+            total_w += float(ch_y.numel())
         if return_top1_miss:
             with torch.no_grad():
                 wrong += int((logits.argmax(dim=-1) != ch_y).sum().item())
-    return (total_loss / float(total_n), (wrong / float(total_n) if return_top1_miss else None), sel_y)
+    return (total_loss / max(1e-12, total_w), (wrong / float(total_n) if return_top1_miss else None), sel_y)
 
 
 def block_causal_mask(
@@ -1540,9 +1572,12 @@ class LoraTrainConfig:
     early_stop_loss: float = 0.15      # stop cleanly when train EMA <= threshold (only when val is empty; 0 disables)
     early_stop_patience: int = 2       # stop after N non-improving val evals (0 disables)
     prefix_cache_mb: int = 192         # float16 frozen-prefix hidden-state cache limit (0 disables)
-    init_mode: str = "standard"        # "standard" | "pissa"
+    init_mode: str = "standard"        # "standard" | "pissa" | "milora"
     use_lora_pro: bool = False         # exact minimum-norm Sylvester tangent-space gradient alignment
-    rho1_keep_ratio: float = 1.0       # < 1.0 keeps top-p excess-loss tokens per sequence (Rho-1)
+    lora_pro_every: int = 1            # apply Sylvester solve every N opt steps
+    rho1_keep_ratio: float = 0.55      # < 1.0 gives top-p base-surprise tokens weight 1.0, others rho1_floor
+    rho1_floor: float = 0.25           # soft syntax floor preserving natural grammar on non-key tokens
+    use_alpha_edit_nullspace: bool = False  # project lora_a orthogonal to everyday anchor hidden subspace
     protect_normal: bool = True        # preserve normal behavior & unrelated knowledge automatically
     qat_ste_ratio: float = 0.0         # fraction of final steps with Straight-Through quant noise (e.g. 0.25)
 
@@ -1597,12 +1632,142 @@ class LoraTrainConfig:
             early_stop_loss=max(0.0, min(5.0, float(d.get("early_stop_loss", 0.15)))),
             early_stop_patience=max(0, min(20, int(d.get("early_stop_patience", 2)))),
             prefix_cache_mb=max(0, min(2048, int(d.get("prefix_cache_mb", 192)))),
-            init_mode="pissa" if str(d.get("init_mode", "standard")).lower() == "pissa" else "standard",
+            init_mode=str(d.get("init_mode", "standard")).lower() if str(d.get("init_mode", "standard")).lower() in ("standard", "pissa", "milora") else "standard",
             use_lora_pro=bool(d.get("use_lora_pro", False)),
-            rho1_keep_ratio=max(0.1, min(1.0, float(d.get("rho1_keep_ratio", 1.0)))),
+            lora_pro_every=max(1, min(16, int(d.get("lora_pro_every", 1)))),
+            rho1_keep_ratio=max(0.1, min(1.0, float(d.get("rho1_keep_ratio", 0.55)))),
+            rho1_floor=max(0.0, min(1.0, float(d.get("rho1_floor", 0.25)))),
+            use_alpha_edit_nullspace=bool(d.get("use_alpha_edit_nullspace", False)),
             protect_normal=bool(d.get("protect_normal", True)),
             qat_ste_ratio=max(0.0, min(0.8, float(d.get("qat_ste_ratio", 0.0)))),
         )
+
+
+def _compute_rho1_weights(
+    model: "nn.Module",
+    spec: cpt.PyTorchModelSpec,
+    train_enc: list[tuple[str, list[int], list[int]]],
+    device: "torch.device",
+    keep_ratio: float = 0.55,
+    floor: float = 0.25,
+    prefix_list: list["torch.Tensor"] | None = None,
+    first_trainable_layer: int = 0,
+) -> list[list[float]]:
+    """Compute Rho-1 base-model surprise weights per token (soft syntax floor preserves natural phrasing)."""
+    out: list[list[float]] = []
+    kr = max(0.1, min(1.0, float(keep_ratio)))
+    fl = max(0.0, min(1.0, float(floor)))
+    with torch.no_grad():
+        for idx, (_cat, ids, lbls) in enumerate(train_enc):
+            w_row = [0.0] * len(lbls)
+            y = torch.tensor([lbls], dtype=torch.long, device=device)
+            shift_y = y[0, 1:]
+            valid_pos = torch.nonzero(shift_y != -100, as_tuple=False).squeeze(-1)
+            if valid_pos.numel() == 0:
+                out.append(w_row)
+                continue
+            if prefix_list is not None:
+                h = _forward_from_prefix(model, [prefix_list[idx]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+            else:
+                x = torch.tensor([ids], dtype=torch.long, device=device)
+                h = _forward_hidden(model, x, None, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=0.0)
+            sel_h = h[0, valid_pos, :].float()
+            sel_y = shift_y[valid_pos]
+            # Per-token NLL (chunked across vocab to stay RAM-safe on 262K vocab!)
+            n_tok = int(sel_h.size(0))
+            tok_nll = np.zeros(n_tok, dtype=np.float32)
+            V = int(spec.vocab_size)
+            if hasattr(model.lm_head, "weight") and not isinstance(model.lm_head, QuantizedBaseLinear):
+                w_lm = model.lm_head.weight
+                b_lm = getattr(model.lm_head, "bias", None)
+                ls = float(spec.logit_scale)
+                cap = float(spec.final_logit_softcapping)
+                w_tgt = w_lm.index_select(0, sel_y).float()
+                z_tgt = (sel_h * w_tgt).sum(dim=-1)
+                if b_lm is not None:
+                    z_tgt = z_tgt + b_lm.index_select(0, sel_y).float()
+                if ls != 1.0:
+                    z_tgt = z_tgt * ls
+                if cap > 0.0:
+                    z_tgt = torch.tanh(z_tgt / cap) * cap
+                m = torch.full((n_tok,), -float("inf"), dtype=torch.float32, device=device)
+                s = torch.zeros((n_tok,), dtype=torch.float32, device=device)
+                for v0 in range(0, V, 8192):
+                    v1 = min(V, v0 + 8192)
+                    wt_c = w_lm[v0:v1].float() if (w_lm.dtype == torch.bfloat16 and device.type == "cpu") else w_lm[v0:v1]
+                    lg = F.linear(sel_h.to(wt_c.dtype), wt_c).float()
+                    if b_lm is not None:
+                        lg = lg + b_lm[v0:v1].float()
+                    if ls != 1.0:
+                        lg = lg * ls
+                    if cap > 0.0:
+                        lg = torch.tanh(lg / cap) * cap
+                    tm = lg.amax(dim=-1)
+                    nm = torch.maximum(m, tm)
+                    s = s * torch.exp(m - nm) + torch.exp(lg - nm.unsqueeze(-1)).sum(dim=-1)
+                    m = nm
+                tok_nll = (m + torch.log(s.clamp(min=1e-30)) - z_tgt).cpu().numpy()
+            else:
+                lg = model.lm_head(sel_h).float()
+                tok_nll = F.cross_entropy(lg, sel_y, reduction="none").cpu().numpy()
+
+            k_keep = max(1, int(math.ceil(kr * n_tok)))
+            thr = float(np.partition(tok_nll, max(0, n_tok - k_keep))[max(0, n_tok - k_keep)])
+            for pi, p_idx in enumerate(valid_pos.tolist()):
+                w_row[p_idx + 1] = 1.0 if float(tok_nll[pi]) >= thr else fl
+            out.append(w_row)
+    return out
+
+
+def _collect_and_save_act_rms(
+    model: "nn.Module",
+    spec: cpt.PyTorchModelSpec,
+    attached: list[tuple[str, Any]],
+    out_path: Path,
+    train_enc: list[tuple[str, list[int], list[int]]],
+    kl_anchors: list[Any],
+    device: "torch.device",
+    train_pref: list["torch.Tensor"] | None = None,
+    kl_pref: list["torch.Tensor"] | None = None,
+    first_trainable_layer: int = 0,
+) -> None:
+    """Capture per-input-channel activation RMS for AWQ-Merge saliency-weighted quantization (< 250 KB)."""
+    if not attached:
+        return
+    sum_x2: dict[str, torch.Tensor] = {}
+    counts: dict[str, int] = {}
+    hooks = []
+    for gn, mod in attached:
+        def _make_hk(k_name: str):
+            def _hk(_m, inp):
+                if inp and inp[0] is not None:
+                    xf = inp[0].detach().float().reshape(-1, inp[0].size(-1))
+                    s2 = xf.pow(2).sum(dim=0).cpu()
+                    sum_x2[k_name] = sum_x2[k_name] + s2 if k_name in sum_x2 else s2
+                    counts[k_name] = counts.get(k_name, 0) + int(xf.size(0))
+            return _hk
+        hooks.append(mod.register_forward_pre_hook(_make_hk(gn)))
+    try:
+        model.eval()
+        with torch.no_grad():
+            for idx, (_cat, ids, _lbls) in enumerate(train_enc):
+                if train_pref is not None and idx < len(train_pref):
+                    _ = _forward_from_prefix(model, [train_pref[idx]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+                else:
+                    _ = _forward_hidden(model, torch.tensor([ids], dtype=torch.long, device=device), None, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=0.0)
+            for k_i, a in enumerate(kl_anchors):
+                a_ids = a[0]
+                if kl_pref is not None and k_i < len(kl_pref):
+                    _ = _forward_from_prefix(model, [kl_pref[k_i]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+                else:
+                    _ = _forward_hidden(model, torch.tensor([a_ids], dtype=torch.long, device=device), None, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=0.0)
+        payload = {gn: torch.sqrt((sum_x2[gn] / max(1, counts[gn])).clamp(min=1e-12)).numpy().astype(np.float32) for gn in sum_x2}
+        if payload:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(out_path, **payload)
+    finally:
+        for hk in hooks:
+            hk.remove()
 
 
 def _normalize_target_modules(requested: list[str], spec: cpt.PyTorchModelSpec) -> set[str]:
@@ -1881,12 +2046,12 @@ def train_lora(
             params_m.append(sub.dora_m)
     ratio_b = max(1.0, float(cfg.lora_plus_ratio))
     param_groups = [
-        {"params": params_a, "lr": cfg.learning_rate, "lr_mult": 1.0},
-        {"params": params_b, "lr": cfg.learning_rate * ratio_b, "lr_mult": ratio_b},
+        {"params": params_a, "lr": cfg.learning_rate, "lr_mult": 1.0, "weight_decay": cfg.weight_decay},
+        {"params": params_b, "lr": cfg.learning_rate * ratio_b, "lr_mult": ratio_b, "weight_decay": 0.0},
     ]
     if params_m:
-        param_groups.append({"params": params_m, "lr": cfg.learning_rate, "lr_mult": 1.0})
-    opt = torch.optim.AdamW(param_groups, weight_decay=cfg.weight_decay)
+        param_groups.append({"params": params_m, "lr": cfg.learning_rate * 0.25, "lr_mult": 0.25, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(param_groups)
     rng = np.random.default_rng(cfg.seed)
     steps_per_epoch = max(1, math.ceil(len(train_enc) / (cfg.micro_batch_size * cfg.grad_accum_steps)))
     total_opt_steps = max(1, cfg.epochs * steps_per_epoch)
@@ -1947,6 +2112,50 @@ def train_lora(
         gc.collect()
         log(f"Cached frozen layers 0–{first_trainable_layer - 1} once ({est_pref_bytes / (1024 * 1024):.1f} MB fp16); evicted {evicted} prefix tensor(s) from RAM.")
 
+    train_tok_weights: list[list[float]] | None = None
+    if cfg.rho1_keep_ratio < 0.999 and train_enc:
+        model.eval()
+        train_tok_weights = _compute_rho1_weights(
+            model, spec, train_enc, device,
+            keep_ratio=cfg.rho1_keep_ratio, floor=cfg.rho1_floor,
+            prefix_list=(train_pref if use_prefix_cache else None),
+            first_trainable_layer=first_trainable_layer,
+        )
+        log(f"Rho-1 soft token weights active (keep={cfg.rho1_keep_ratio:.2f}, floor={cfg.rho1_floor:.2f}).")
+
+    ae_bank = None
+    if cfg.use_alpha_edit_nullspace and kl_anchors:
+        import alpha_edit as _ae
+        ae_bank = _ae.NullSpaceBank(ws, sketch_rank=min(128, max(16, int(spec.hidden_size) // 16)))
+        hooks_ae = []
+        ae_buf: dict[str, list[np.ndarray]] = {}
+        for gn_ae, mod_ae in attached:
+            def _mk_hook(name_k: str):
+                def _hk(_m, inp):
+                    if inp and inp[0] is not None:
+                        x_d = inp[0].detach().float().reshape(-1, inp[0].size(-1)).cpu().numpy()
+                        ae_buf.setdefault(name_k, []).append(x_d)
+                return _hk
+            hooks_ae.append(mod_ae.register_forward_pre_hook(_mk_hook(gn_ae)))
+        try:
+            model.eval()
+            with torch.no_grad():
+                for k_i, (a_ids, _a_lbls, _a_idx, _a_lp) in enumerate(kl_anchors[:8]):
+                    if use_prefix_cache:
+                        _ = _forward_from_prefix(model, [kl_pref[k_i]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+                    else:
+                        ax = torch.tensor([a_ids], dtype=torch.long, device=device)
+                        _ = _forward_hidden(model, ax, None, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=0.0)
+            for gn_ae, chunks in ae_buf.items():
+                if chunks:
+                    K0 = np.concatenate(chunks, axis=0).T  # [d_in, N]
+                    ae_bank.update(gn_ae, K0, persist=True)
+            log(f"AlphaEdit anchor null-space built for {len(ae_buf)} matrix/matrices.")
+        finally:
+            for hk in hooks_ae:
+                hk.remove()
+            ae_buf.clear()
+
     # Baseline val loss before step 1 (reuses val_pref when cached)
     init_val_loss, init_val_cats = _eval_split(
         model, val_enc, device, spec, cancel=cancel,
@@ -2006,14 +2215,17 @@ def train_lora(
                     mod_q.qat_ste_active = ste_on
                 max_len = max(len(b[1]) for b in batch)
                 pad_id = 0
-                inp_rows, lbl_rows, mask_rows = [], [], []
-                for _cat, ids, lbls, _tidx in batch:
+                inp_rows, lbl_rows, mask_rows, wt_rows = [], [], [], []
+                for _cat, ids, lbls, tidx in batch:
                     pad = max_len - len(ids)
                     inp_rows.append(ids + [pad_id] * pad)
                     lbl_rows.append(lbls + [-100] * pad)
                     mask_rows.append([1] * len(ids) + [0] * pad)
+                    if train_tok_weights is not None:
+                        wt_rows.append(train_tok_weights[tidx] + [0.0] * pad)
                     total_tokens += len(ids)
                 y = torch.tensor(lbl_rows, dtype=torch.long, device=device)
+                w_tok = torch.tensor(wt_rows, dtype=torch.float32, device=device) if train_tok_weights is not None else None
                 attn_m = torch.tensor(mask_rows, dtype=torch.long, device=device) if len(batch) > 1 else None
                 if use_prefix_cache:
                     b_prefs = [train_pref[b[3]] for b in batch]
@@ -2023,7 +2235,7 @@ def train_lora(
                 else:
                     x = torch.tensor(inp_rows, dtype=torch.long, device=device)
                     hidden = _forward_hidden(model, x, attn_m, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=cfg.neftune_alpha)
-                loss, _, _ = masked_lm_head_loss(model, hidden, y, spec, z_loss_weight=cfg.z_loss_weight)
+                loss, _, _ = masked_lm_head_loss(model, hidden, y, spec, z_loss_weight=cfg.z_loss_weight, token_weights=w_tok)
                 loss_val = float(loss.item())
                 if math.isfinite(loss_val):
                     (loss / float(cfg.grad_accum_steps)).backward()
@@ -2056,13 +2268,16 @@ def train_lora(
                                 eff_kl_weight = min(float(cfg.kl_max_weight), eff_kl_weight * 1.25)
                             elif kl_val < 0.5 * cfg.kl_target:
                                 eff_kl_weight = max(0.02, eff_kl_weight * 0.90)
-                    if cfg.use_lora_pro:
+                    if cfg.use_lora_pro and ((opt_step - 1) % max(1, int(cfg.lora_pro_every)) == 0):
                         apply_lora_pro_grads(attached)
                     cur_lr = lr_at(opt_step)
                     for pg in opt.param_groups:
                         pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
                     torch.nn.utils.clip_grad_norm_(trainable, cfg.max_grad_norm)
                     opt.step()
+                    if ae_bank is not None:
+                        import alpha_edit as _ae
+                        _ae.project_lora_a_nullspace(attached, ae_bank)
                     opt.zero_grad(set_to_none=True)
 
                     step_loss = accum_loss / float(accum_count)
@@ -2131,6 +2346,18 @@ def train_lora(
         # Keep final snapshot if no val split reduced loss
         if best_val_loss is not None and init_val_loss is not None and best_val_loss == init_val_loss and not val_enc:
             best_state = _snapshot_lora_state(attached)
+        # Capture empirical activation RMS for AWQ-Merge saliency-weighted quantization
+        try:
+            _collect_and_save_act_rms(
+                model, spec, attached,
+                adapters_dir(ws) / cfg.name / "act_rms.npz",
+                train_enc[:24], kl_anchors[:8], device,
+                train_pref=(train_pref if use_prefix_cache else None),
+                kl_pref=(kl_pref if use_prefix_cache else None),
+                first_trainable_layer=first_trainable_layer,
+            )
+        except Exception:
+            pass
         saved_meta = _save_final(aborted=False)
         saved_meta["final_train_loss"] = _safe_float(round(last_train_loss, 4)) if last_train_loss is not None else None
         saved_meta["stopped_early"] = bool(stopped_early)

@@ -67,7 +67,7 @@ def edit_target(model, L, part="mlp"):
         raise ValueError(f"Layer must be 0–{model.n_layer - 1}")
     if not model.attribution_exact:
         raise ValueError("In this architecture a layer's output reaches the answer through later mixing steps "
-                         "(Gemma 3n, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet")
+                         "(Gemma 3n, Gemma 4, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet")
     if part == "attn":
         return _attn_target(model, L)
     post = model.post_norm_names(L)[1]

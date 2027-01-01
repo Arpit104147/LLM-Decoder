@@ -528,8 +528,36 @@ def _generation_tag():
     return Generation
 
 
-def render_chat(meta, messages, thinking=False):
+def _sanitize_user_specials(content, meta):
+    """Break literal control/special tokens inside untrusted user messages so encode(special=True) cannot inject turns."""
+    if not isinstance(content, str) or "<" not in content:
+        return content
+    toks = meta.get("tokenizer.ggml.tokens") or []
+    types = meta.get("tokenizer.ggml.token_type") or []
+    specials = {
+        "<turn|>", "<|turn>", "<|channel>", "<channel|>",
+        "<start_of_turn>", "<end_of_turn>", "<|im_start|>", "<|im_end|>",
+        "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>",
+        "<|tool_response>", "<|tool_call>", "<tool_call|>", "<bos>", "<eos>", "</s>",
+    }
+    if toks and types and len(toks) == len(types):
+        for t, ty in zip(toks, types):
+            if ty in (3, 4) and isinstance(t, str) and len(t) >= 3 and "<" in t and ">" in t:
+                specials.add(t)
+    for sp in sorted(specials, key=len, reverse=True):
+        if sp in content:
+            content = content.replace(sp, sp[0] + "\u200b" + sp[1:])
+    return content
+
+
+def render_chat(meta, messages, thinking=False, sanitize_special=True):
     """Prompt text from the model's own chat template (Jinja, like llama.cpp / transformers)."""
+    if sanitize_special and messages:
+        messages = [
+            {**m, "content": _sanitize_user_specials(m.get("content"), meta)}
+            if isinstance(m, dict) and m.get("role") == "user" else m
+            for m in messages
+        ]
     tpl = meta.get("tokenizer.chat_template")
     if tpl:
         try:
@@ -858,6 +886,82 @@ class LazyWeights:
         return self._remember(key, self._scales(name, arr, e))
 
 
+class LazyRowMatrix:
+    """Zero-copy mmap row view for huge 2D tables (token_embd.weight / output.weight) under low-RAM budgets."""
+
+    def __init__(self, lazy_T, name, max_rows=None):
+        self.T = lazy_T
+        self.name = name
+        full_rows, cols = int(lazy_T.shapes[name][0]), int(lazy_T.shapes[name][1])
+        self.max_rows = full_rows if max_rows is None else min(full_rows, int(max_rows))
+        self.shape = (self.max_rows, cols)
+        self.ndim = 2
+        self.dtype = np.float32
+
+    def __len__(self):
+        return self.max_rows
+
+    def _apply_pending(self, r0, arr):
+        ed = self.T.pending.get(self.name)
+        if not ed:
+            return arr
+        cols = self.shape[1]
+        b0, b1 = r0 * cols, (r0 + arr.shape[0]) * cols
+        sub = {k - b0: v for k, v in ed.items() if b0 <= k < b1}
+        return core._apply_flat(arr.copy(), sub).astype(np.float32, copy=False) if sub else arr
+
+    def _apply_scales(self, arr):
+        for n in _scale_names(self.T, self.name):
+            sc = self.T[n]
+            if sc.ndim == 0 or sc.size == 1 or sc.shape[-1] == arr.shape[-1]:
+                arr = (arr * sc).astype(np.float32, copy=False)
+        return arr
+
+    def rows(self, idx):
+        rt = self.T.ot[self.name]
+        idx_arr = np.asarray(idx, dtype=np.int64)
+        flat = idx_arr.reshape(-1)
+        cols = self.shape[1]
+        if flat.size == 0:
+            return np.empty((*idx_arr.shape, cols), dtype=np.float32)
+        uniq, inv = np.unique(flat, return_inverse=True)
+        u_rows = np.empty((len(uniq), cols), dtype=np.float32)
+        for ui, r in enumerate(uniq):
+            r_i = int(r)
+            if r_i < 0:
+                r_i += self.max_rows
+            row = np.asarray(core.tensor_tile(rt, r_i, 1, 0, cols), dtype=np.float32).reshape(1, cols)
+            u_rows[ui] = self._apply_pending(r_i, row)[0]
+        u_rows = self._apply_scales(u_rows)
+        return u_rows[inv].reshape(*idx_arr.shape, cols)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, (int, np.integer)):
+            return self.rows([int(idx)])[0]
+        if isinstance(idx, slice):
+            r0, r1, step = idx.indices(self.max_rows)
+            if r0 == 0 and step == 1 and r1 > 4096:
+                return LazyRowMatrix(self.T, self.name, max_rows=r1)
+            if step == 1:
+                rt = self.T.ot[self.name]
+                arr = np.asarray(core.tensor_tile(rt, r0, r1 - r0, 0, self.shape[1]), dtype=np.float32).reshape(r1 - r0, self.shape[1])
+                return self._apply_scales(self._apply_pending(r0, arr))
+            return self.rows(range(r0, r1, step))
+        return self.rows(idx)
+
+    def matmul_t(self, xf, dot_fn=None, tile_rows=4096):
+        V, D = self.shape
+        x_in = dot_fn(xf, self.name) if dot_fn is not None else xf
+        out = np.empty((x_in.shape[0], V), dtype=np.float32)
+        rt = self.T.ot[self.name]
+        for v0 in range(0, V, tile_rows):
+            nr = min(tile_rows, V - v0)
+            tile = np.asarray(core.tensor_tile(rt, v0, nr, 0, D), dtype=np.float32).reshape(nr, D)
+            tile = self._apply_scales(self._apply_pending(v0, tile))
+            out[:, v0:v0 + nr] = x_in @ tile.T
+        return out
+
+
 def _natural_shape(t):
     return _unpadded(reversed([int(v) for v in t.shape]))
 
@@ -1033,8 +1137,15 @@ class Model:
         self.swa = int(g("attention.sliding_window") or 0)
         self.swa_l = self._swa_layers()
         self.ff = int(_per(g("feed_forward_length"), 0, 0) or 0)
-        self.E = T["token_embd.weight"]
-        self.U = T.get("output.weight", self.E)
+        def _maybe_lazy_2d(nm):
+            if isinstance(T, LazyWeights) and nm in T.shapes:
+                sh = T.shapes[nm]
+                if len(sh) == 2 and int(sh[0]) * int(sh[1]) * 4 > max(64 * 1024 * 1024, int(T.budget // 2)):
+                    return LazyRowMatrix(T, nm)
+            return T[nm]
+
+        self.E = _maybe_lazy_2d("token_embd.weight")
+        self.U = _maybe_lazy_2d("output.weight") if "output.weight" in T else self.E
         self.out_norm, self.out_norm_b = T.get("output_norm.weight"), T.get("output_norm.bias")
         self.out_bias = T.get("output.bias")
 
@@ -1089,6 +1200,17 @@ class Model:
         y = self.dot_input(x, self.tensor_name(L, part)) @ self.w(L, part).T
         b = self.w(L, name + ".bias")
         return y + b if b is not None else y
+
+    @property
+    def cpu_dot(self):
+        return bool(self.T.cpu_dot) if isinstance(self.T, LazyWeights) else bool(getattr(self, "_cpu_dot_flag", False))
+
+    @cpu_dot.setter
+    def cpu_dot(self, val):
+        if isinstance(self.T, LazyWeights):
+            self.T.cpu_dot = bool(val)
+        else:
+            self._cpu_dot_flag = bool(val)
 
     def dot_input(self, x, name):
         return self.T.dot_input(name, x) if isinstance(self.T, LazyWeights) else x
@@ -1473,7 +1595,10 @@ class Model:
 
     def logits(self, xf):
         name = "output.weight" if "output.weight" in self.T else "token_embd.weight"
-        y = self.dot_input(xf, name) @ self.U.T
+        if isinstance(self.U, LazyRowMatrix):
+            y = self.U.matmul_t(xf, dot_fn=self.dot_input, tile_rows=4096)
+        else:
+            y = self.dot_input(xf, name) @ self.U.T
         if self.out_bias is not None:
             y = y + self.out_bias
         if self.logit_scale != 1.0:
@@ -3536,11 +3661,26 @@ def build(T, meta):
     return model
 
 
-def load_file(path, log=lambda m: None, lowmem_budget=None):
+def load_file(path, log=lambda m: None, lowmem_budget="auto"):
     """Model + tokenizer straight from a .gguf file (no workspace): used by the tests.
-    lowmem_budget (bytes): use the low-memory mode with this cache size instead of loading everything."""
+    lowmem_budget: 'auto' (default) picks LazyWeights automatically when eager FP32 would exceed 35% of the app RAM budget;
+    pass False/0 to force eager loading, or an integer byte budget for explicit low-memory caching."""
     reader = core.open_gguf(Path(path))[0]          # split files, large vocabularies and the newer weight formats
     meta = {k: core.json_safe(v) for k, v in core.read_metadata(reader).items()}
+    if lowmem_budget == "auto":
+        fp32_bytes = 0
+        for t in reader.tensors:
+            sh = _natural_shape(t)
+            if sh:
+                fp32_bytes += int(np.prod(sh)) * 4
+        budget = core.effective_ram_budget_bytes()
+        if fp32_bytes > 0.35 * budget:
+            lowmem_budget = min(2 * 1024 ** 3, max(256 * 1024 ** 2, int(0.18 * budget)))
+            log(f"Auto low-memory mode enabled ({fp32_bytes / 1e9:.1f} GB FP32 > 35% of {budget / 1e9:.1f} GB app RAM budget; cache={lowmem_budget / 1e6:.0f} MB).")
+        else:
+            lowmem_budget = None
+    elif not lowmem_budget:
+        lowmem_budget = None
     return build_file_model(reader, meta, lowmem_budget), make_tokenizer(meta), meta
 
 

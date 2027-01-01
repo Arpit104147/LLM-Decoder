@@ -38,15 +38,9 @@ def _detect_host_hardware() -> dict[str, Any]:
                     break
     except Exception:
         pass
-    avail_gb = 0.0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    avail_gb = int(line.split()[1]) / (1024 * 1024)
-                    break
-    except Exception:
-        avail_gb = (core.total_ram() or 8e9) / (1024 ** 3)
+    mem_s = core.get_memory_settings()
+    avail_gb = float(mem_s.get("avail_gb") or 0.0)
+    budget_gb = float(mem_s.get("effective_budget_gb") or avail_gb)
 
     n_gpu = int(torch.cuda.device_count()) if (TORCH_OK and torch.cuda.is_available()) else 0
     gpu_vram_gb = 0.0
@@ -58,6 +52,9 @@ def _detect_host_hardware() -> dict[str, Any]:
     return {
         "cpu_count": int(os.cpu_count() or 1),
         "avail_ram_gb": round(avail_gb, 1),
+        "ram_budget_gb": round(budget_gb, 1),
+        "ram_budget_mode": mem_s.get("mode", "auto"),
+        "no_repack_mode": mem_s.get("no_repack", "auto"),
         "has_avx2": "avx2" in flags,
         "has_avx_vnni": "avx_vnni" in flags or cpu_ops.HAS_AVX_VNNI,
         "has_native_cpu_kernels": cpu_ops.HAS_NATIVE_CPU_KERNELS,
@@ -106,6 +103,12 @@ def auto_plan_hardware(
         simd = "AVX-VNNI" if hw.get("has_avx_vnni") else ("AVX2" if hw.get("has_avx2") else "FP32")
         reason = f"Dense {params_b:.2f}B model on CPU ({simd}) — use fused zero-dequant kernels + CCE + PiSSA/LoRA-Pro."
 
+    ram_budget_gb = float(hw.get("ram_budget_gb") or hw.get("avail_ram_gb") or 16.0)
+    recommend_no_repack = (params_b >= 12.0) and (ram_budget_gb < max(20.0, params_b * 1.1))
+    ram_warning = None
+    if params_b >= 12.0 and ram_budget_gb < params_b * 0.75:
+        ram_warning = f"Model ({params_b:.1f}B) is large for current app RAM budget ({ram_budget_gb:.1f} GB). Low-RAM --no-repack and streaming mode are recommended."
+
     return {
         "engine": engine,
         "arch": arch,
@@ -113,6 +116,8 @@ def auto_plan_hardware(
         "params_b": round(params_b, 2),
         "use_streaming_shard": use_streaming,
         "data_pipeline": "streaming_dsir_packed" if use_streaming else "in_memory_mixture",
+        "recommend_no_repack": recommend_no_repack,
+        "ram_warning": ram_warning,
         "reason": reason,
         "hardware": hw,
     }

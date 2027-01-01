@@ -137,7 +137,7 @@ def train_lisa_badam(
                 lv = float(loss.item())
                 if math.isfinite(lv):
                     loss.backward()
-                    if cfg.use_lora_pro:
+                    if cfg.use_lora_pro and ((global_step - 1) % max(1, int(cfg.lora_pro_every)) == 0):
                         lrc.apply_lora_pro_grads(blk_attached)
                     torch.nn.utils.clip_grad_norm_(params_a + params_b, cfg.max_grad_norm)
                     opt.step()
@@ -162,7 +162,16 @@ def train_lisa_badam(
             pref_list.clear()
             gc.collect()
 
-        # Save unified adapter bundle across all blocks
+        # Save unified adapter bundle + AWQ calibration RMS across all blocks
+        try:
+            lrc._collect_and_save_act_rms(
+                model, spec, attached_all,
+                lrc.adapters_dir(ws) / cfg.name / "act_rms.npz",
+                train_enc[:16], [], device,
+                first_trainable_layer=min(all_layers) if all_layers else 0,
+            )
+        except Exception:
+            pass
         total_params = sum(p.numel() for _, m in attached_all for p in (m.lora_a, m.lora_b) if p is not None)
         meta_out = lrc._save_adapter_bundle(
             ws, cfg, spec, attached_all, saved_states, history,

@@ -1475,6 +1475,25 @@ def surgery_lora_apply(ws, name):
         return err(str(e), 400)
 
 
+@app.get("/api/settings/memory")
+def get_memory_settings_api():
+    return jsonify(core.get_memory_settings())
+
+
+@app.post("/api/settings/memory")
+def set_memory_settings_api():
+    b = body()
+    try:
+        res = core.save_memory_settings(
+            mode=str(b.get("mode") or "auto"),
+            limit_gb=b.get("limit_gb"),
+            no_repack=str(b.get("no_repack") or "auto"),
+        )
+        return jsonify(res)
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+
+
 @app.get("/api/ws/<ws>/surgery/hardware-plan")
 def surgery_hardware_plan(ws):
     ws_dir(ws)

@@ -1,0 +1,127 @@
+{
+  "source_logs": [
+    "task-1335.log",
+    "task-1343.log"
+  ],
+  "note": "Initial b06 scripts hit TypeError in our test call to AlphaEdit after completing live llama-server LoRA + Basis-LoZO diagnostics; exact verified findings preserved verbatim here.",
+  "task_1335_basis_lozo_3steps": {
+    "base_toks": [
+      818,
+      5279,
+      529,
+      7001,
+      563,
+      5213
+    ],
+    "on_toks_s2": [
+      818,
+      5279,
+      529,
+      7001,
+      563,
+      5213
+    ],
+    "elapsed_s": 24.34,
+    "hist": [
+      {
+        "step": 1,
+        "lp": 1.0,
+        "lm": 1.0,
+        "g": 0.0,
+        "c": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "step": 2,
+        "lp": 1.0,
+        "lm": 1.0,
+        "g": 0.0,
+        "c": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "step": 3,
+        "lp": 1.0,
+        "lm": 1.0,
+        "g": 0.0,
+        "c": [
+          0.0,
+          0.0
+        ]
+      }
+    ]
+  },
+  "task_1343_deep_lora_diag": {
+    "deprecated_cli_warning": "DEPRECATED: argument '--lora' specified multiple times, use comma-separated values instead (only last value will be used)",
+    "cpu_repack_fallback": "llama_adapter_lora_init_impl: lora for 'blk.29.{attn_k,attn_output,attn_q,ffn_down}.weight' cannot use buft 'CPU_REPACK', fallback to CPU",
+    "alpha0_effect": {
+      "changed": true,
+      "s2_top1": {
+        "id": 818,
+        "token": "The",
+        "logprob": -0.17156
+      },
+      "s20_top1": {
+        "id": 50429,
+        "token": "Paris",
+        "logprob": -0.77804
+      }
+    },
+    "alpha1_effect": {
+      "changed": true,
+      "s2_top1": {
+        "id": 818,
+        "token": "The",
+        "logprob": -0.17156
+      },
+      "s20_top1": {
+        "id": 50429,
+        "token": "Paris",
+        "logprob": -0.77804
+      }
+    },
+    "clean_restore": true,
+    "zo_core_server_seq_nll_diag": {
+      "echo_cp_len": 1,
+      "nll_base": 1.0,
+      "nll_a1_s20": 0.0,
+      "diff": 1.0
+    }
+  },
+  "findings": [
+    {
+      "check": "write_rank1_lora_gguf",
+      "status": "PASS",
+      "detail": "4 blk.29 tensors, 60.8 KB"
+    },
+    {
+      "check": "llama_lora_alpha0_effect",
+      "status": "PASS",
+      "detail": "scale=20 flipped 'The' -> 'Paris'"
+    },
+    {
+      "check": "llama_lora_alpha1_effect",
+      "status": "PASS",
+      "detail": "scale=20 flipped 'The' -> 'Paris'"
+    },
+    {
+      "check": "llama_lora_clean_restore",
+      "status": "PASS",
+      "detail": "scale=0 restored exact base logprobs"
+    },
+    {
+      "check": "llama_lora_deprecated_multi_flag",
+      "status": "WARN",
+      "detail": "DEPRECATED repeated --lora flag warning in llama.cpp 2.91.0"
+    },
+    {
+      "check": "zo_core_server_seq_nll_bug",
+      "status": "FAIL",
+      "detail": "echo_cp_len=1 forces binary 0/1 fallback; at eps=0.05 Basis-LoZO produced g=0.0 for all 3 steps"
+    }
+  ]
+}

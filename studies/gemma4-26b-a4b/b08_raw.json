@@ -1,0 +1,334 @@
+{
+  "started_at": "2027-01-02T00:29:24+0530",
+  "chat_template_cases": {
+    "simple_user": {
+      "ok": true,
+      "len_chars": 72,
+      "n_toks": 15,
+      "repr": "'<bos><|turn>user\\nHello!<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": true
+    },
+    "with_system": {
+      "ok": true,
+      "len_chars": 116,
+      "n_toks": 29,
+      "repr": "'<bos><|turn>system\\nYou are concise.<turn|>\\n<|turn>user\\nWhat is 2+2?<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": null
+    },
+    "multi_turn": {
+      "ok": true,
+      "len_chars": 118,
+      "n_toks": 27,
+      "repr": "'<bos><|turn>user\\nHi<turn|>\\n<|turn>model\\nHello!<turn|>\\n<|turn>user\\nBye<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": null
+    },
+    "empty_user": {
+      "ok": true,
+      "len_chars": 66,
+      "n_toks": 13,
+      "repr": "'<bos><|turn>user\\n<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": null
+    },
+    "trailing_assistant": {
+      "ok": true,
+      "len_chars": 98,
+      "n_toks": 25,
+      "repr": "'<bos><|turn>user\\nCount:<turn|>\\n<|turn>model\\n1, 2,<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": null
+    },
+    "unknown_role": {
+      "ok": true,
+      "len_chars": 76,
+      "n_toks": 16,
+      "repr": "'<bos><|turn>system\\nBe safe.<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'",
+      "thinking_differs": null
+    }
+  },
+  "api_rows": [
+    {
+      "method": "GET",
+      "url": "/",
+      "body": null,
+      "status": 200,
+      "ms": 6.7,
+      "bytes": 215178,
+      "ok": true,
+      "sample": "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>LLM Decoder</title>\n<link rel=\"stylesheet\" href=\"/static/surgery.css\">\n<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg x"
+    },
+    {
+      "method": "GET",
+      "url": "/api/workspaces",
+      "body": null,
+      "status": 200,
+      "ms": 0.9,
+      "bytes": 3,
+      "ok": true,
+      "sample": "[]\n"
+    },
+    {
+      "method": "GET",
+      "url": "/api/study/models",
+      "body": null,
+      "status": 200,
+      "ms": 7.2,
+      "bytes": 2049,
+      "ok": true,
+      "sample": "[{\"bytes\":36129599648,\"name\":\"Agent-Venus-35BA3B-Q4_K_M\",\"parts\":1,\"path\":\"/home/arpit/.lmstudio/models/bartowski/Agent-Venus-35BA3B-GGUF/Agent-Venus-35BA3B-Q4_K_M.gguf\"},{\"bytes\":720425472,\"name\":\"gemma-3-1B-it-QAT-Q4_0\",\"parts\":1,\"path\":\"/home/arpit/.lmstudi"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/open",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf"
+      },
+      "status": 200,
+      "ms": 2002.4,
+      "bytes": 236714,
+      "ok": true,
+      "sample": "{\"overview\":{\"architecture\":\"gemma4\",\"code\":{\"pytorch\":{\"reason\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now.\",\"supported\":false,\"tier\":2},\"reason\":null,\"supported\":true},\"c"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/tokenize",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "text": "Hello \u0928\u092e\u0938\u094d\u0924\u0947 \ud83d\ude80"
+      },
+      "status": 200,
+      "ms": 293.4,
+      "bytes": 272,
+      "ok": true,
+      "sample": "{\"ids\":[9259,173040,236743,242015],\"pieces\":[],\"tokens\":[{\"id\":9259,\"special\":false,\"text\":\"Hello\"},{\"id\":173040,\"special\":false,\"text\":\" \\u0928\\u092e\\u0938\\u094d\\u0924\\u0947\"},{\"id\":236743,\"special\":false,\"text\":\" \"},{\"id\":242015,\"special\":false,\"text\":\"\\ud83"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/film/input",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "text": "Capital of France is"
+      },
+      "status": 200,
+      "ms": 3.7,
+      "bytes": 236,
+      "ok": true,
+      "sample": "{\"ngram\":null,\"tokens\":[{\"control\":true,\"id\":2,\"text\":\"<bos>\"},{\"control\":false,\"id\":64753,\"text\":\"Capital\"},{\"control\":false,\"id\":529,\"text\":\" of\"},{\"control\":false,\"id\":7001,\"text\":\" France\"},{\"control\":false,\"id\":563,\"text\":\" is\"}]}\n"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/tensor",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "name": "blk.0.attn_q.weight",
+        "row": 0,
+        "rows": 4,
+        "cols": 4
+      },
+      "status": 200,
+      "ms": 1.4,
+      "bytes": 1747,
+      "ok": true,
+      "sample": "{\"bits\":4.5,\"bytes\":6488064,\"column\":0,\"explain\":\"Turns each token's hidden vector into a query: 'what am I looking for in earlier tokens?'\",\"group\":\"attention\",\"how\":\"Blocks of 32: one shared scale and a 4-bit integer each.\",\"n\":11534336,\"n_cols\":2816,\"n_rows"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/tensor",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "name": "blk.0.ffn_gate_exps.weight",
+        "row": 0,
+        "rows": 4,
+        "cols": 4
+      },
+      "status": 400,
+      "ms": 0.6,
+      "bytes": 70,
+      "ok": false,
+      "sample": "{\"error\":\"No tensor named 'blk.0.ffn_gate_exps.weight' in this file\"}\n"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/tensor",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "name": "blk.29.layer_output_scale.weight",
+        "row": 0,
+        "rows": 1,
+        "cols": 1
+      },
+      "status": 200,
+      "ms": 0.9,
+      "bytes": 517,
+      "ok": true,
+      "sample": "{\"bits\":32.0,\"bytes\":4,\"column\":0,\"explain\":\"A multiplier stored next to a matrix (used by some quantized formats) or a learned scaling factor.\",\"group\":\"norm\",\"how\":\"Plain 32-bit floats: exact, the largest.\",\"n\":1,\"n_cols\":1,\"n_rows\":1,\"name\":\"blk.29.layer_ou"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/tensor",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "name": "DOES_NOT_EXIST",
+        "row": 0,
+        "rows": 4,
+        "cols": 4
+      },
+      "status": 400,
+      "ms": 0.6,
+      "bytes": 58,
+      "ok": true,
+      "sample": "{\"error\":\"No tensor named 'DOES_NOT_EXIST' in this file\"}\n"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/open",
+      "body": {
+        "path": "/nonexistent/model.gguf"
+      },
+      "status": 400,
+      "ms": 0.7,
+      "bytes": 58,
+      "ok": true,
+      "sample": "{\"error\":\"Model file not found: /nonexistent/model.gguf\"}\n"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/code",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "mode": "pytorch"
+      },
+      "status": 400,
+      "ms": 1.7,
+      "bytes": 143,
+      "ok": true,
+      "sample": "{\"error\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now.\"}\n"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/code",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+        "mode": "numpy"
+      },
+      "status": 200,
+      "ms": 276.0,
+      "bytes": 86790,
+      "ok": true,
+      "sample": "{\"code\":\"# Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized  \\u2014  gemma4\\n# 25.2 billion weights, 14.44 GB on disk, 30 layers, hidden size 2,816, vocabulary 262,144\\n#\\n# Generated by LLM Decoder from the GGUF file. The steps use GGUF metadata and the local P"
+    },
+    {
+      "method": "POST",
+      "url": "/api/study/code/package",
+      "body": {
+        "path": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf"
+      },
+      "status": 400,
+      "ms": 1.3,
+      "bytes": 143,
+      "ok": true,
+      "sample": "{\"error\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now.\"}\n"
+    }
+  ],
+  "elapsed_s": 15.57,
+  "findings": [
+    {
+      "check": "render_chat_simple_user",
+      "status": "PASS",
+      "detail": "n_toks=15 repr='<bos><|turn>user\\nHello!<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'"
+    },
+    {
+      "check": "render_chat_with_system",
+      "status": "PASS",
+      "detail": "n_toks=29 repr='<bos><|turn>system\\nYou are concise.<turn|>\\n<|turn>user\\nWhat is 2+2?<turn|>\\n<|turn>model\\n<|channel>th'"
+    },
+    {
+      "check": "render_chat_multi_turn",
+      "status": "PASS",
+      "detail": "n_toks=27 repr='<bos><|turn>user\\nHi<turn|>\\n<|turn>model\\nHello!<turn|>\\n<|turn>user\\nBye<turn|>\\n<|turn>model\\n<|channel>'"
+    },
+    {
+      "check": "render_chat_empty_user",
+      "status": "PASS",
+      "detail": "n_toks=13 repr='<bos><|turn>user\\n<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'"
+    },
+    {
+      "check": "render_chat_trailing_assistant",
+      "status": "PASS",
+      "detail": "n_toks=25 repr='<bos><|turn>user\\nCount:<turn|>\\n<|turn>model\\n1, 2,<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'"
+    },
+    {
+      "check": "render_chat_unknown_role",
+      "status": "PASS",
+      "detail": "n_toks=16 repr='<bos><|turn>system\\nBe safe.<turn|>\\n<|turn>model\\n<|channel>thought\\n<channel|>'"
+    },
+    {
+      "check": "api_GET_root",
+      "status": "PASS",
+      "detail": "HTTP 200 (6.7ms) <!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>L"
+    },
+    {
+      "check": "api_GET_api_workspaces",
+      "status": "PASS",
+      "detail": "HTTP 200 (0.9ms) []\n"
+    },
+    {
+      "check": "api_GET_api_study_models",
+      "status": "PASS",
+      "detail": "HTTP 200 (7.2ms) [{\"bytes\":36129599648,\"name\":\"Agent-Venus-35BA3B-Q4_K_M\",\"parts\":1,\"path\":\"/home/arpit/.lmstudio/models/bartowski/Agent-Venus-35BA3B-GGUF/Ag"
+    },
+    {
+      "check": "api_POST_api_study_open",
+      "status": "PASS",
+      "detail": "HTTP 200 (2002.4ms) {\"overview\":{\"architecture\":\"gemma4\",\"code\":{\"pytorch\":{\"reason\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumP"
+    },
+    {
+      "check": "api_POST_api_study_tokenize",
+      "status": "PASS",
+      "detail": "HTTP 200 (293.4ms) {\"ids\":[9259,173040,236743,242015],\"pieces\":[],\"tokens\":[{\"id\":9259,\"special\":false,\"text\":\"Hello\"},{\"id\":173040,\"special\":false,\"text\":\" \\u"
+    },
+    {
+      "check": "api_POST_api_study_film_input",
+      "status": "PASS",
+      "detail": "HTTP 200 (3.7ms) {\"ngram\":null,\"tokens\":[{\"control\":true,\"id\":2,\"text\":\"<bos>\"},{\"control\":false,\"id\":64753,\"text\":\"Capital\"},{\"control\":false,\"id\":529,\"text"
+    },
+    {
+      "check": "api_POST_api_study_tensor_blk.0.attn_q",
+      "status": "PASS",
+      "detail": "HTTP 200 (1.4ms) {\"bits\":4.5,\"bytes\":6488064,\"column\":0,\"explain\":\"Turns each token's hidden vector into a query: 'what am I looking for in earlier tokens?'\""
+    },
+    {
+      "check": "api_POST_api_study_tensor_blk.0.ffn_ga",
+      "status": "WARN",
+      "detail": "HTTP 400 (0.6ms) {\"error\":\"No tensor named 'blk.0.ffn_gate_exps.weight' in this file\"}\n"
+    },
+    {
+      "check": "api_POST_api_study_tensor_blk.29.layer",
+      "status": "PASS",
+      "detail": "HTTP 200 (0.9ms) {\"bits\":32.0,\"bytes\":4,\"column\":0,\"explain\":\"A multiplier stored next to a matrix (used by some quantized formats) or a learned scaling fact"
+    },
+    {
+      "check": "api_POST_api_study_tensor_DOES_NOT_EXI",
+      "status": "PASS",
+      "detail": "HTTP 400 (0.6ms) {\"error\":\"No tensor named 'DOES_NOT_EXIST' in this file\"}\n"
+    },
+    {
+      "check": "api_POST_api_study_open_neg",
+      "status": "PASS",
+      "detail": "HTTP 400 (0.7ms) {\"error\":\"Model file not found: /nonexistent/model.gguf\"}\n"
+    },
+    {
+      "check": "api_POST_api_study_code_pytorch",
+      "status": "PASS",
+      "detail": "HTTP 400 (1.7ms) {\"error\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now."
+    },
+    {
+      "check": "api_POST_api_study_code_numpy",
+      "status": "PASS",
+      "detail": "HTTP 200 (276.0ms) {\"code\":\"# Google_Gemma 4 26B A4B It Qat Q4_0 Unquantized  \\u2014  gemma4\\n# 25.2 billion weights, 14.44 GB on disk, 30 layers, hidden size "
+    },
+    {
+      "check": "api_POST_api_study_code_package_neg",
+      "status": "PASS",
+      "detail": "HTTP 400 (1.3ms) {\"error\":\"Native PyTorch specialization for 'gemma4' is scheduled for Tier 2/3; NumPy model.py and the local llama.cpp runner are ready now."
+    }
+  ]
+}

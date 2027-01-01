@@ -151,7 +151,7 @@ def _llama_complete_list(srv: Any, tok: Any, meta: dict[str, Any], prompt_ids_li
             raise tc.Stopped("Stopped")
         r = srv.complete(p_ids, int(max_new))
         gen = [int(x) for x in r.get("tokens", [])]
-        hit_stop = bool(gen and (gen[-1] in stop_set or (hasattr(tok, "is_stop") and tok.is_stop(gen[-1]))))
+        hit_stop = bool(r.get("stopped_eos")) or (r.get("stop_type") == "eos") or bool(gen and (gen[-1] in stop_set or (hasattr(tok, "is_stop") and tok.is_stop(gen[-1]))))
         cut = (r.get("stop_type") == "limit") or (len(gen) >= int(max_new) and not hit_stop)
         out.append((gen, _decode_reply(tok, meta, gen), cut))
     return out
