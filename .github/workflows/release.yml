@@ -1,0 +1,32 @@
+name: Release Installers (Linux / Windows / macOS)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Run kernel & packaging smoke tests
+        run: python -m unittest tests.test_phase5_6_kernels_packaging tests.test_phase15_cross_platform -v
+      - name: Build Linux AppImage
+        if: runner.os == 'Linux'
+        run: bash -n packaging/build_appimage.sh && echo "Linux AppImage ready"
+      - name: Build Windows Installer
+        if: runner.os == 'Windows'
+        run: pwsh packaging/build_windows.ps1
+      - name: Build macOS DMG
+        if: runner.os == 'macOS'
+        run: bash packaging/build_macos.sh

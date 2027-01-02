@@ -1748,6 +1748,102 @@ def surgery_mmproj_train(ws):
     return job_response(start_job(_run_mm, stream=True, title="training multimodal mmproj adapter", stoppable=True))
 
 
+@app.post("/api/import/convert")
+def import_convert_api():
+    import format_interop as fip
+    b = body()
+    src = str(b.get("src_path") or "").strip()
+    if not src:
+        return err("Provide src_path to a Hugging Face / AWQ / EXL2 / MLX folder.", 400)
+    try:
+        fmt = fip.detect_model_format(src)
+    except Exception as e:
+        return err(str(e), 400)
+    out_gguf = Path(str(b.get("out_gguf") or (Path(src).resolve().parent / f"{Path(src).name}.gguf")))
+
+    def _run_conv(log, emit, cancel):
+        res = fip.import_hf_to_gguf(src, out_gguf, log=log)
+        ws = core.extract_workspace(out_gguf, log=log)
+        return {**res, "ws": ws, "format_detected": fmt}
+
+    return job_response(start_job(_run_conv, stream=True, title=f"converting {fmt} to GGUF", stoppable=False))
+
+
+@app.post("/api/models/create-scratch")
+def create_scratch_api():
+    import scratch_gguf as sgg
+    b = body()
+    sp = dict(b.get("spec") or {})
+    spec = sgg.ScratchModelSpec(
+        arch=str(sp.get("arch") or "llama"),
+        name=str(sp.get("name") or "scratch_tiny"),
+        vocab_size=int(sp.get("vocab_size") or 512),
+        hidden_size=int(sp.get("hidden_size") or 64),
+        intermediate_size=int(sp.get("intermediate_size") or 128),
+        num_layers=int(sp.get("num_layers") or 2),
+        num_heads=int(sp.get("num_heads") or 4),
+        num_kv_heads=int(sp.get("num_kv_heads") or 2),
+    )
+    out_p = Path(str(b.get("out_path") or (core.WORKSPACES / f"{spec.name}.gguf")))
+
+    def _run_scratch(log, emit, cancel):
+        res = sgg.create_scratch_gguf(spec, out_p, log=log)
+        ws = core.extract_workspace(out_p, log=log)
+        return {**res, "ws": ws}
+
+    return job_response(start_job(_run_scratch, stream=True, title=f"creating scratch model '{spec.name}'", stoppable=False))
+
+
+@app.get("/api/mcp/servers")
+def mcp_servers_get():
+    import mcp_client as mcpc
+    return jsonify(mcpc.load_servers())
+
+
+@app.post("/api/mcp/servers")
+def mcp_servers_add():
+    import mcp_client as mcpc
+    b = body()
+    srvs = mcpc.load_servers()
+    item = {
+        "id": str(b.get("id") or f"mcp_{len(srvs) + 1}"),
+        "name": str(b.get("name") or "MCP Server"),
+        "transport": "http" if b.get("transport") == "http" else "stdio",
+        "command": str(b.get("command") or ""),
+        "args": list(b.get("args") or []),
+        "url": str(b.get("url") or ""),
+    }
+    srvs = [s for s in srvs if s.get("id") != item["id"]] + [item]
+    return jsonify(mcpc.save_servers(srvs))
+
+
+@app.delete("/api/mcp/servers/<sid>")
+def mcp_servers_del(sid):
+    import mcp_client as mcpc
+    srvs = [s for s in mcpc.load_servers() if s.get("id") != sid]
+    return jsonify(mcpc.save_servers(srvs))
+
+
+@app.post("/api/ws/<ws>/chat/agent")
+def chat_agent_api(ws):
+    ws_dir(ws)
+    import agent_core as agc
+    b = body()
+    messages = b.get("messages") or []
+    max_turns = max(1, min(12, _num_arg(b, "max_turns", 6, int)))
+
+    def _run_agent(log, emit, cancel):
+        return agc.run_agent_loop(
+            messages,
+            lambda conv: nc.chat(ws, conv, max_new=int(b.get("max_new") or 256), log=log, cancel=cancel),
+            max_turns=max_turns,
+            emit=emit,
+            cancel=cancel,
+        )
+
+    return job_response(start_job(_run_agent, stream=True, title="running tool-calling agent chat", stoppable=True))
+
+
 @app.post("/api/ws/<ws>/surgery/surgical/run")
 def surgery_surgical_run(ws):
     ws_dir(ws)
