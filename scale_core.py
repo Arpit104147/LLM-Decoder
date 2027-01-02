@@ -123,100 +123,26 @@ def auto_plan_hardware(
     }
 
 
-_DISTRIBUTED_SCRIPT = '''"""Standalone FSDP2 / DDP LoRA training script exported by LLM-Decoder.
-Launch on 8x GPUs:   torchrun --nproc_per_node=8 train_distributed.py --shard ./shard_dir --out ./out.lora.gguf
-Quick CPU dry-run:   python train_distributed.py --dry-run --cpu --out ./dry.lora.gguf
-"""
-from __future__ import annotations
-import argparse
-import json
-import math
-import os
-from pathlib import Path
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from gguf import GGUFWriter
-
-
-def _export_lora_gguf(path: Path, arch: str, named_loras: dict[str, tuple[torch.Tensor, torch.Tensor]], scale: float) -> None:
-    w = GGUFWriter(str(path), arch)
-    w.add_string("general.type", "adapter")
-    w.add_string("adapter.type", "lora")
-    w.add_float32("adapter.lora.alpha", 0.0)
-    for gn, (a, b) in named_loras.items():
-        w.add_tensor(gn + ".lora_a", a.detach().cpu().float().numpy().astype(np.float16))
-        w.add_tensor(gn + ".lora_b", (b.detach().cpu().float().numpy() * scale).astype(np.float16))
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="dsir_shard_config.json")
-    ap.add_argument("--shard", default="")
-    ap.add_argument("--out", default="cluster_adapter.lora.gguf")
-    ap.add_argument("--steps", type=int, default=2)
-    ap.add_argument("--rank", type=int, default=8)
-    ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--cpu", action="store_true")
-    args = ap.parse_args()
-
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8")) if Path(args.config).is_file() else {"arch": "llama", "hidden_size": 64}
-    arch = str(cfg.get("arch", "llama"))
-    device = torch.device("cpu" if (args.cpu or not torch.cuda.is_available()) else "cuda")
-
-    if args.dry_run:
-        d = int(cfg.get("hidden_size", 64))
-        r = max(1, int(args.rank))
-        lin = nn.Linear(d, d, bias=False).to(device)
-        lin.weight.requires_grad_(False)
-        lora_a = nn.Parameter(torch.randn(r, d, device=device) * (1.0 / math.sqrt(d)))
-        lora_b = nn.Parameter(torch.zeros(d, r, device=device))
-        scale = float(2 * r) / math.sqrt(float(r))
-        opt = torch.optim.AdamW([lora_a, lora_b], lr=args.lr)
-        for _ in range(args.steps):
-            x = torch.randn(2, 8, d, device=device)
-            y = torch.randn(2, 8, d, device=device)
-            out = lin(x) + scale * F.linear(F.linear(x, lora_a), lora_b)
-            loss = F.mse_loss(out, y)
-            loss.backward()
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-        _export_lora_gguf(Path(args.out), arch, {"blk.0.attn_output.weight": (lora_a, lora_b)}, scale)
-        print(f"Dry-run OK: exported {args.out}")
-        return
-
-    # Full distributed path initializes torch.distributed automatically when run via torchrun
-    import torch.distributed as dist
-    if "RANK" in os.environ and not dist.is_initialized():
-        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
-    raise RuntimeError("Pass your packed shard + HF/GGUF base path to launch full FSDP2/DDP training.")
-
-
-if __name__ == "__main__":
-    main()
-'''
+_DISTRIBUTED_SCRIPT_PATH = Path(__file__).resolve().parent / "cluster_trainer_template.py"
 
 
 def export_cluster_bundle(ws: str, out_path: str | Path | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Export a self-contained torchrun FSDP2/DDP cluster job .zip package."""
+    """Export a self-contained torchrun FSDP2/DTensor/DDP cluster job .zip package."""
     d = core.workspace_dir(ws)
     info = core.load_info(d)
     arch = str(info.get("architecture") or "llama")
     out = Path(out_path) if out_path else (d / "exports" / f"{ws}_cluster_job.zip")
     out.parent.mkdir(parents=True, exist_ok=True)
+    dist_src = _DISTRIBUTED_SCRIPT_PATH.read_text(encoding="utf-8")
 
     shard_cfg = {
         "workspace": ws,
         "model_name": info.get("model_name"),
         "arch": arch,
         "fingerprint": info.get("fingerprint"),
-        "hidden_size": 64,
+        "hidden_size": int(info.get("hidden_size") or 64),
+        "vocab_size": int(info.get("vocab_size") or 512),
+        "n_layers": int(info.get("block_count") or 2),
         "recommended_plan": auto_plan_hardware(ws, dataset_rows=100_000, dataset_mb=500.0),
         "user_config": dict(config or {}),
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -225,12 +151,12 @@ def export_cluster_bundle(ws: str, out_path: str | Path | None = None, config: d
         f"# LLM-Decoder Cluster Training Bundle — `{ws}`\n\n"
         "```bash\n"
         "pip install -r requirements_gpu.txt\n"
-        "torchrun --nproc_per_node=8 train_distributed.py --shard ./packed_shard --out ./cluster_adapter.lora.gguf\n"
+        "torchrun --nproc_per_node=8 train_distributed.py --base-gguf ./model.gguf --shard ./packed_shard --strategy fsdp2 --out ./cluster_adapter.lora.gguf\n"
         "```\n\n"
-        "Then drop `cluster_adapter.lora.gguf` back into LLM-Decoder for Smart-Bit Merge & 3-way verification!\n"
+        "Drop `cluster_adapter.lora.gguf` back into LLM-Decoder for Smart-Bit Merge & 3-way verification!\n"
     )
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("train_distributed.py", _DISTRIBUTED_SCRIPT)
+        zf.writestr("train_distributed.py", dist_src)
         zf.writestr("dsir_shard_config.json", json.dumps(shard_cfg, indent=2))
         zf.writestr("requirements_gpu.txt", "torch>=2.4\nnumpy\ngguf\n")
         zf.writestr("README_RUN.md", readme)

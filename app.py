@@ -1642,6 +1642,112 @@ def surgery_export_cluster_job(ws):
         return err(str(e), 400)
 
 
+@app.post("/api/ws/<ws>/surgery/full-ft/train")
+def surgery_full_ft_train(ws):
+    ws_dir(ws)
+    import full_ft_core as ffc
+    b = body()
+    try:
+        cfg = ffc.FullFTConfig.from_dict(b.get("config") or {})
+        mix_spec = dsc.DatasetMixtureSpec.from_dict(b.get("mixture") or {}) if b.get("mixture") else None
+        raw_texts = b.get("texts") if isinstance(b.get("texts"), list) else None
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+    hf_token = b.get("hf_token") or None
+
+    def _run_fft(log, emit, cancel):
+        src = dsc.build_mixture(mix_spec, hf_token=hf_token, log=log, cancel=cancel) if mix_spec else raw_texts
+        return ffc.train_full_parameters(ws, src, cfg, log=log, emit=emit, cancel=cancel)
+
+    return job_response(start_job(_run_fft, stream=True, title=f"full-param FT '{cfg.name}' ({cfg.mode})", stoppable=True))
+
+
+@app.post("/api/ws/<ws>/surgery/align/train")
+def surgery_align_train(ws):
+    ws_dir(ws)
+    import align_core as alc
+    b = body()
+    pref_rows = b.get("preference_data") or []
+    if not isinstance(pref_rows, list) or not pref_rows:
+        return err("Provide non-empty preference_data list of {prompt, chosen, rejected}.", 400)
+    try:
+        cfg = alc.AlignConfig.from_dict(b.get("config") or {})
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+
+    def _run_align(log, emit, cancel):
+        return alc.train_preference(ws, pref_rows, cfg, log=log, emit=emit, cancel=cancel)
+
+    return job_response(start_job(_run_align, stream=True, title=f"aligning '{cfg.name}' ({cfg.method})", stoppable=True))
+
+
+@app.post("/api/ws/<ws>/surgery/rl/grpo")
+def surgery_rl_grpo(ws):
+    ws_dir(ws)
+    import align_core as alc
+    b = body()
+    prompts = b.get("rl_prompts") or []
+    if not isinstance(prompts, list) or not prompts:
+        return err("Provide non-empty rl_prompts list.", 400)
+    raw_cfg = dict(b.get("config") or {})
+    name = lrc._validate_name(str(raw_cfg.get("name") or "grpo_1"))
+
+    def _run_grpo(log, emit, cancel):
+        return alc.train_grpo(
+            ws, prompts,
+            name=name,
+            variant=str(raw_cfg.get("variant") or "dr_grpo"),
+            rank=int(raw_cfg.get("rank") or 8),
+            group_size=int(raw_cfg.get("group_size") or 4),
+            max_new=int(raw_cfg.get("max_new") or 12),
+            steps=int(raw_cfg.get("steps") or 4),
+            learning_rate=float(raw_cfg.get("learning_rate") or 2e-4),
+            log=log, emit=emit, cancel=cancel,
+        )
+
+    return job_response(start_job(_run_grpo, stream=True, title=f"RLVR '{name}' ({raw_cfg.get('variant', 'dr_grpo')})", stoppable=True))
+
+
+@app.get("/api/ws/<ws>/mmproj/info")
+def mmproj_info_api(ws):
+    ws_dir(ws)
+    import mm_core as mmc
+    import universal_arch as uarch
+    comps = uarch.has_mmproj_companion(ws)
+    if not comps:
+        return jsonify({"found": False, "companions": []})
+    try:
+        info = mmc.inspect_mmproj(comps[0])
+        return jsonify({"found": True, **info})
+    except Exception as e:
+        return jsonify({"found": False, "error": str(e), "companions": comps})
+
+
+@app.post("/api/ws/<ws>/surgery/mmproj/train")
+def surgery_mmproj_train(ws):
+    ws_dir(ws)
+    import mm_core as mmc
+    import universal_arch as uarch
+    b = body()
+    mm_path = b.get("mmproj_path") or (uarch.has_mmproj_companion(ws) or [None])[0]
+    if not mm_path:
+        return err("No companion mmproj*.gguf found for this workspace.", 400)
+    pairs = b.get("pairs") or []
+    cfg = b.get("config") or {}
+
+    def _run_mm(log, emit, cancel):
+        return mmc.train_mmproj_lora(
+            ws, mm_path, pairs,
+            name=str(cfg.get("name") or "mm_tuned"),
+            steps=int(cfg.get("steps") or 10),
+            lr=float(cfg.get("lr") or 5e-3),
+            train_vision=bool(cfg.get("train_vision", False)),
+            log=log, emit=emit, cancel=cancel,
+        )
+
+    return job_response(start_job(_run_mm, stream=True, title="training multimodal mmproj adapter", stoppable=True))
+
+
 @app.post("/api/ws/<ws>/surgery/surgical/run")
 def surgery_surgical_run(ws):
     ws_dir(ws)

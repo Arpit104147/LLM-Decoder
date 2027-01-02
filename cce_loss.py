@@ -344,3 +344,98 @@ def cce_sparse_kl_loss(
         h, w, bias, ref_top_idx, ref_top_lp,
         float(logit_scale), float(softcap), int(tile_size),
     )
+
+
+class _CCESeqLogProbsFn(torch.autograd.Function):
+    """Exact per-token log p(targets[t] | h[t]) via online vocab-tiled LSE (zero [T, V] allocation!)."""
+
+    @staticmethod
+    def forward(ctx, h, w, bias, targets, logit_scale: float, softcap: float, tile_size: int):
+        T, D = h.shape
+        V = w.size(0)
+        dev = h.device
+        hf = h.detach().float()
+        valid = targets >= 0
+        safe_tgt = targets.clamp(min=0)
+        w_tgt = w.index_select(0, safe_tgt).float()
+        z_tgt = (hf * w_tgt).sum(dim=-1)
+        if bias is not None:
+            z_tgt = z_tgt + bias.index_select(0, safe_tgt).float()
+        if logit_scale != 1.0:
+            z_tgt = z_tgt * logit_scale
+        if softcap > 0.0:
+            z_tgt = softcap * torch.tanh(z_tgt / softcap)
+
+        lse = torch.full((T,), -float("inf"), dtype=torch.float32, device=dev)
+        with torch.no_grad():
+            for v0 in range(0, V, tile_size):
+                v1 = min(V, v0 + tile_size)
+                wt = w[v0:v1].float()
+                z = hf @ wt.T
+                if bias is not None:
+                    z = z + bias[v0:v1].float()
+                if logit_scale != 1.0:
+                    z = z * logit_scale
+                if softcap > 0.0:
+                    z = softcap * torch.tanh(z / softcap)
+                lse = torch.logaddexp(lse, torch.logsumexp(z, dim=-1))
+
+        lp = torch.where(valid, z_tgt - lse, torch.zeros_like(z_tgt))
+        ctx.save_for_backward(h, w, bias if bias is not None else torch.empty(0), safe_tgt, valid, lse)
+        ctx.has_bias = bias is not None
+        ctx.logit_scale = float(logit_scale)
+        ctx.softcap = float(softcap)
+        ctx.tile_size = int(tile_size)
+        return lp
+
+    @staticmethod
+    def backward(ctx, grad_lp):
+        h, w, bias_t, safe_tgt, valid, lse = ctx.saved_tensors
+        bias = bias_t if ctx.has_bias else None
+        ls, cap, ts = ctx.logit_scale, ctx.softcap, ctx.tile_size
+        T, D = h.shape
+        V = w.size(0)
+        hf = h.detach().float()
+        gl = torch.where(valid, grad_lp.detach().float(), torch.zeros_like(grad_lp.float()))
+        grad_h = torch.zeros_like(hf)
+        with torch.no_grad():
+            w_tgt = w.index_select(0, safe_tgt).float()
+            z_tgt_raw = (hf * w_tgt).sum(dim=-1)
+            if bias is not None:
+                z_tgt_raw = z_tgt_raw + bias.index_select(0, safe_tgt).float()
+            u_tgt = z_tgt_raw * ls if ls != 1.0 else z_tgt_raw
+            d_tgt = (1.0 - torch.tanh(u_tgt / cap).square()) * ls if cap > 0.0 else torch.full_like(u_tgt, ls)
+            grad_h.add_(w_tgt * (gl * d_tgt).unsqueeze(-1))
+
+            for v0 in range(0, V, ts):
+                v1 = min(V, v0 + ts)
+                wt = w[v0:v1].float()
+                z_raw = hf @ wt.T
+                if bias is not None:
+                    z_raw = z_raw + bias[v0:v1].float()
+                z = z_raw * ls if ls != 1.0 else z_raw
+                if cap > 0.0:
+                    zc = cap * torch.tanh(z / cap)
+                    p = torch.exp(zc - lse.unsqueeze(-1))
+                    g = -(gl.unsqueeze(-1) * p) * (1.0 - (zc / cap).square()) * ls
+                else:
+                    p = torch.exp(z - lse.unsqueeze(-1))
+                    g = -(gl.unsqueeze(-1) * p) * ls
+                grad_h.addmm_(g, wt)
+        return grad_h.to(h.dtype), None, None, None, None, None, None
+
+
+def sequence_logprobs_cce(
+    h: torch.Tensor,
+    w: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    logit_scale: float = 1.0,
+    softcap: float = 0.0,
+    tile_size: int = 4096,
+) -> torch.Tensor:
+    """Return exact per-token log p(targets[t] | h[t]) without allocating [T, V] logits."""
+    return _CCESeqLogProbsFn.apply(
+        h, w, bias, targets, float(logit_scale), float(softcap), int(tile_size),
+    )
