@@ -1,0 +1,41 @@
+{
+  "model": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-3-1B-it-QAT-GGUF/gemma-3-1B-it-QAT-Q4_0.gguf",
+  "ts": "2027-01-02 11:29:49",
+  "imatrix": {
+    "tokens": 13,
+    "n_tensors": 61,
+    "seconds": 6.29
+  },
+  "lora_v2": {
+    "steps": 12,
+    "init_loss": 9.357,
+    "final_loss": 0.4892,
+    "train_seconds": 70.6,
+    "has_act_rms": true,
+    "merged_bytes": 749303808,
+    "base_bytes": 720425472,
+    "size_growth_pct": 4.01
+  },
+  "verify_v2": {
+    "recall_before_pct": 0.0,
+    "recall_after_pct": 0.0,
+    "ppl_drift_pct": 19.54,
+    "retention_verdict": "Slight Style Shift",
+    "merge_check": {
+      "merged_file": "gemma-3-1B-it-QAT-Q4_0_v2_milora_rho1_smart.gguf",
+      "engine": "llama",
+      "merged_recall_pct": 0.0,
+      "lora_vs_merged_f1_pct": 93.8,
+      "top1_agreement_pct": 100.0,
+      "max_logit_diff": 1.122,
+      "tip": "Merge fidelity looks solid!"
+    }
+  },
+  "orpo": {
+    "init_margin": -1.0514,
+    "final_margin": 2.9334,
+    "final_acc": 1.0,
+    "seconds": 7.2
+  },
+  "total_seconds": 164.4
+}

@@ -1,0 +1,66 @@
+{
+  "model": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+  "mem_avail_gb_start": 25.29,
+  "ts": "2027-01-02 11:32:50",
+  "lowmem_load": {
+    "rss_before_mb": 238.7,
+    "rss_after_load_mb": 487.1,
+    "rss_delta_load_mb": 248.4,
+    "rss_after_fwd_mb": 6275.1,
+    "load_and_fwd_s": 36.22,
+    "logits_shape": [
+      1,
+      262144
+    ],
+    "finite": true,
+    "u_is_lazy": "LazyRowMatrix"
+  },
+  "injection_guard": {
+    "raw_control_blocked": true
+  },
+  "q6k_real_bench": {
+    "shape": [
+      262144,
+      2816
+    ],
+    "m1_ms": 191.1,
+    "m32_ms": 707.1,
+    "prev_m1_ms": 157.4,
+    "prev_m32_ms": 4974.6,
+    "m32_speedup_x": 7.04
+  },
+  "mmproj_inspect": {
+    "has_vision": true,
+    "has_audio": false,
+    "projector_type": "mlp",
+    "n_vision_tensors": 355,
+    "n_audio_tensors": 0,
+    "n_projector_tensors": 1
+  },
+  "codegen_ext": {
+    "supported": true,
+    "tier": 3,
+    "lines": 203
+  },
+  "llama_server_no_repack": {
+    "server_rss_mb": 14014.7,
+    "prev_repack_rss_mb": 27000.0,
+    "teacher_forced_nll": 4.9271,
+    "finite_continuous_nll": true
+  },
+  "basis_lozo_live": {
+    "steps": 3,
+    "losses": [
+      8.0195,
+      8.0172,
+      8.0027
+    ],
+    "g_norms": [
+      0.3824,
+      0.4586,
+      0.0494
+    ],
+    "any_nonzero_grad": true
+  },
+  "mem_avail_gb_end": 23.1
+}

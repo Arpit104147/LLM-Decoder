@@ -83,7 +83,13 @@ def build_server_args(
     if int(gpu_layers) <= 0:
         args.extend(["--device", "none"])
     args.extend(["--no-warmup", "--jinja"])
-    use_nr = bool(core.should_no_repack(Path(model))) if no_repack == "auto" else bool(no_repack)
+    if no_repack == "auto":
+        try:
+            use_nr = bool(core.should_no_repack(Path(model).stat().st_size))
+        except OSError:
+            use_nr = False
+    else:
+        use_nr = bool(no_repack)
     if use_nr:
         args.append("--no-repack")
     if mmproj is not None:
