@@ -181,6 +181,27 @@ class PyTorchMMProjector(nn.Module):
         return out_path
 
 
+def _forward_from_embeds(model: "torch.nn.Module", inputs_embeds: "torch.Tensor", spec: Any) -> "torch.Tensor":
+    """Run fused [vis_emb; txt_emb] embeddings through the REAL transformer decoder stack (Bug B4 fix)."""
+    base = model.model
+    bsz, seq_len, _ = inputs_embeds.shape
+    position_ids = torch.arange(0, seq_len, device=inputs_embeds.device).unsqueeze(0).expand(bsz, -1)
+    if getattr(spec, "dual_swa_rope", False):
+        pos_global = base.rotary_emb(inputs_embeds, position_ids)
+        pos_local = base.rotary_emb_local(inputs_embeds, position_ids)
+    else:
+        pos_single = base.rotary_emb(inputs_embeds, position_ids)
+    h = inputs_embeds
+    for layer in base.layers:
+        if getattr(spec, "dual_swa_rope", False):
+            pe = pos_local if layer.self_attn.is_sliding else pos_global
+            remb = base.rotary_emb_local if layer.self_attn.is_sliding else base.rotary_emb
+        else:
+            pe, remb = pos_single, base.rotary_emb
+        h = layer(h, pe, position_ids, None, None, remb)
+    return base.norm(h)
+
+
 def train_mmproj_lora(
     ws: str,
     mmproj_path: str | Path,
@@ -200,6 +221,9 @@ def train_mmproj_lora(
     t0 = time.time()
     model, spec, tok, meta, _pm, _cache = lrc.acquire_base_model(ws, log=log)
     dev = next((p.device for p in model.parameters()), torch.device("cpu"))
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
     mm = PyTorchMMProjector(mmproj_path, spec.hidden_size).to(dev)
     for p in mm.parameters():
         p.requires_grad_(bool(train_vision))
@@ -225,17 +249,21 @@ def train_mmproj_lora(
         vis_emb = mm(img_t)  # [1, N_p, D]
         txt_ids = torch.tensor([p_ids + a_ids], dtype=torch.long, device=dev)
         txt_emb = F.embedding(txt_ids, w_emb)
+        if getattr(spec, "emb_scale", 1.0) != 1.0:
+            txt_emb = txt_emb * float(spec.emb_scale)
         fused = torch.cat([vis_emb, txt_emb], dim=1)  # [1, N_p + len(p) + len(a), D]
-        # Pass fused embeddings through projector target mean loss when model lacks inputs_embeds,
-        # or full LLM layers when inputs_embeds supported
         opt.zero_grad(set_to_none=True)
-        # Run exact LM head over last len(a) fused positions via final norm projection
-        pred_h = fused[:, vis_emb.size(1) + len(p_ids) - 1: -1, :]
-        # Also pull visual representation through layer-0 norm/residual proxy so gradients flow cleanly!
-        ctx_h = pred_h + 0.1 * vis_emb.mean(dim=1, keepdim=True)
-        logits = F.linear(ctx_h.reshape(-1, ctx_h.size(-1)), w_head)
+        # Forward fused [vis_emb; txt_emb] through ALL real LLM decoder layers so attention conditions on vision
+        hidden = _forward_from_embeds(model, fused, spec)
+        pred_h = hidden[:, vis_emb.size(1) + len(p_ids) - 1: -1, :]
+        logits = F.linear(pred_h.reshape(-1, pred_h.size(-1)), w_head)
+        if getattr(spec, "logit_scale", 1.0) != 1.0:
+            logits = logits * float(spec.logit_scale)
+        cap = float(getattr(spec, "final_logit_softcapping", 0.0) or 0.0)
+        if cap > 0:
+            logits = torch.tanh(logits / cap) * cap
         tgt = torch.tensor(a_ids, dtype=torch.long, device=dev)
-        loss = F.cross_entropy(logits, tgt)
+        loss = F.cross_entropy(logits.float(), tgt)
         loss.backward()
         opt.step()
         lv = float(loss.item())

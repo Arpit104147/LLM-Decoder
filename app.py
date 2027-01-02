@@ -1016,12 +1016,28 @@ def chat(ws):
                     thinking=bool(b.get("thinking")), which="original" if b.get("weights") == "original" else "edited")
     except (TypeError, ValueError):
         return err("Settings must be numbers")
-    msgs = [{"role": m.get("role"), "content": str(m.get("content", ""))} for m in b.get("messages", [])
-            if m.get("role") in ("system", "user", "assistant")]
+    msgs = []
+    for m in b.get("messages", []):
+        if m.get("role") not in ("system", "user", "assistant", "tool"):
+            continue
+        cnt = m.get("content", "")
+        if isinstance(cnt, list):
+            msgs.append({"role": m.get("role"), "content": cnt})
+        else:
+            msgs.append({"role": m.get("role"), "content": str(cnt)})
     if b.get("engine") == "llama":                     # llama.cpp runs the file itself: any model it knows, no trace
+        llama_extra = {}
+        if b.get("grammar"):
+            llama_extra["grammar"] = str(b["grammar"])
+        if isinstance(b.get("json_schema"), dict):
+            llama_extra["json_schema"] = b["json_schema"]
+        if b.get("mirostat") in (1, 2, "1", "2"):
+            llama_extra["mirostat"] = int(b["mirostat"])
+        if b.get("mmproj"):
+            llama_extra["mmproj"] = str(b["mmproj"])
         def chat(log, emit, cancel):
             tc.unload()                                # don't hold a second copy of the model in memory
-            return nc.chat(ws, msgs, emit=emit, cancel=cancel, log=log, **opts)
+            return nc.chat(ws, msgs, emit=emit, cancel=cancel, log=log, **opts, **llama_extra)
         return job_response(start_job(chat, stream=True, title="writing a chat reply"))
     return job_response(start_job(tc.chat, ws, msgs, stream=True, **opts))
 
@@ -1762,9 +1778,9 @@ def import_convert_api():
     out_gguf = Path(str(b.get("out_gguf") or (Path(src).resolve().parent / f"{Path(src).name}.gguf")))
 
     def _run_conv(log, emit, cancel):
-        res = fip.import_hf_to_gguf(src, out_gguf, log=log)
+        res = fip.import_any_to_gguf(src, out_gguf, log=log)
         ws = core.extract_workspace(out_gguf, log=log)
-        return {**res, "ws": ws, "format_detected": fmt}
+        return {**res, "ws": ws}
 
     return job_response(start_job(_run_conv, stream=True, title=f"converting {fmt} to GGUF", stoppable=False))
 

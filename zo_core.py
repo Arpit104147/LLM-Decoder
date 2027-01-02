@@ -593,6 +593,8 @@ def train_basis_lozo_llama(
     hot_expert_ids: list[int] | None = None,
     ctx: int = 512,
     seed: int = 42,
+    n_probs: int = 48,
+    parallel_slots: bool = False,
     log=print,
     emit=None,
     cancel=None,
@@ -652,7 +654,8 @@ def train_basis_lozo_llama(
             # Use comma-separated --lora flag (fixes llama.cpp 2.91.0 deprecation warning, P2-1)
             all_lora_paths = ([str(frozen_stage_path)] if frozen_stage_path is not None else []) + [str(p) for p in b_paths]
             extra = ["--lora", ",".join(all_lora_paths), "--lora-init-without-apply"]
-            srv = tst._Llama(base_gguf, ctx=ctx, par=1, log=log, extra=extra, no_repack="auto")
+            use_par = 2 if (parallel_slots and anchors and kl_weight > 0) else 1
+            srv = tst._Llama(base_gguf, ctx=ctx, par=use_par, log=log, extra=extra, no_repack="auto")
             try:
                 def _apply(vec: np.ndarray) -> None:
                     scales = ([1.0] if frozen_stage_path is not None else []) + vec.tolist()
@@ -662,15 +665,25 @@ def train_basis_lozo_llama(
                 if anchors and kl_weight > 0:
                     _apply(np.zeros(K, dtype=np.float32))
                     for a_ids, a_plen in anchors:
-                        base_anchor_nlls.append(_server_seq_nll(srv, a_ids, a_plen, max_ans_toks=8))
+                        base_anchor_nlls.append(_server_seq_nll(srv, a_ids, a_plen, max_ans_toks=8, n_probs=n_probs))
 
                 def _eval_obj(vec: np.ndarray, tok_ids: list[int], p_len: int) -> float:
                     _apply(vec)
-                    loss_val = _server_seq_nll(srv, tok_ids, p_len)
+                    if base_anchor_nlls and use_par >= 2:
+                        from concurrent.futures import ThreadPoolExecutor
+                        ai = (len(history)) % len(anchors)
+                        a_ids, a_plen = anchors[ai]
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            f_task = pool.submit(_server_seq_nll, srv, tok_ids, p_len, 16, n_probs)
+                            f_anc = pool.submit(_server_seq_nll, srv, a_ids, a_plen, 8, n_probs)
+                            loss_val = f_task.result()
+                            a_nll = f_anc.result()
+                        return float(loss_val + float(kl_weight) * max(0.0, a_nll - base_anchor_nlls[ai]))
+                    loss_val = _server_seq_nll(srv, tok_ids, p_len, n_probs=n_probs)
                     if base_anchor_nlls:
                         ai = (len(history)) % len(anchors)
                         a_ids, a_plen = anchors[ai]
-                        a_nll = _server_seq_nll(srv, a_ids, a_plen, max_ans_toks=8)
+                        a_nll = _server_seq_nll(srv, a_ids, a_plen, max_ans_toks=8, n_probs=n_probs)
                         loss_val += float(kl_weight) * max(0.0, a_nll - base_anchor_nlls[ai])
                     return float(loss_val)
 

@@ -52,7 +52,12 @@
       use_less_coreset: false,
       less_keep_ratio: 0.5,
       qat_ste_ratio: 0.0,
+      pack_sequences: true,
+      kl_every: 2,
     },
+    fullFt: { name: "fft_1", mode: "apollo_mini", epochs: 1, learning_rate: 5e-5, rank: 8 },
+    align: { name: "align_1", method: "orpo", epochs: 1, learning_rate: 5e-5, dataJson: '[{"prompt":"Hi","chosen":"Hello! How can I help?","rejected":"no"}]' },
+    mm: { name: "mm_tuned", steps: 8, lr: 5e-3, train_vision: false, info: null },
     mem: { mode: "auto", limit_gb: null, no_repack: "auto", total_gb: 0, avail_gb: 0, effective_budget_gb: 0 },
     mergePrecision: "smart",
     verifyReport: null,
@@ -443,9 +448,12 @@
       <div class="card">
         <div class="sg-head">
           <h2><span class="sg-step">3</span>Run update</h2>
-          <div class="seg">
-            <button id="sgModeLora" class="${SG.mode === "lora" ? "on" : ""}">Train LoRA Adapter (any dataset)</button>
-            <button id="sgModeSurg" class="${SG.mode === "surgical" ? "on" : ""}">Quick Surgical Fix (Q&amp;A only)</button>
+          <div class="seg" style="flex-wrap:wrap">
+            <button id="sgModeLora" class="${SG.mode === "lora" ? "on" : ""}">LoRA / MoE / ZO</button>
+            <button id="sgModeFft" class="${SG.mode === "full_ft" ? "on" : ""}">Full-Param FT (APOLLO-Mini)</button>
+            <button id="sgModeAlign" class="${SG.mode === "align" ? "on" : ""}">Align / RL (ORPO / Dr. GRPO)</button>
+            <button id="sgModeMm" class="${SG.mode === "mm" ? "on" : ""}">Multimodal (mmproj)</button>
+            <button id="sgModeSurg" class="${SG.mode === "surgical" ? "on" : ""}">Surgical Fix</button>
           </div>
         </div>
 
@@ -499,6 +507,7 @@
               <div class="sg-field"><label>Prefix cache (MB, 0=off)</label><input id="sgPrefCache" type="number" step="32" min="0" max="2048" value="${SG.lora.prefix_cache_mb}"></div>
               <div class="sg-field"><label>NEFTune noise alpha</label><input id="sgNeft" type="number" step="1" min="0" max="20" value="${SG.lora.neftune_alpha}"></div>
               <div class="sg-field"><label>QAT-STE final fraction (0–0.5)</label><input id="sgQat" type="number" step="0.05" min="0" max="0.5" value="${SG.lora.qat_ste_ratio}"></div>
+              <div class="sg-field"><label>KL every N steps (speed)</label><input id="sgKlEvery" type="number" min="1" max="16" value="${SG.lora.kl_every}"></div>
               <div class="sg-field"><label>Adapter file format</label>
                 <select id="sgLoraDtype">
                   <option value="F16" ${SG.lora.export_dtype === "F16" ? "selected" : ""}>F16 (recommended, easiest)</option>
@@ -522,9 +531,53 @@
               <label class="small"><input type="checkbox" id="sgAlphaEdit" ${SG.lora.use_alpha_edit_nullspace ? "checked" : ""}> AlphaEdit null-space</label>
               <label class="small"><input type="checkbox" id="sgRslora" ${SG.lora.use_rslora ? "checked" : ""}> rsLoRA scaling</label>
               <label class="small"><input type="checkbox" id="sgDora" ${SG.lora.use_dora ? "checked" : ""}> DoRA (magnitude + direction)</label>
+              <label class="small"><input type="checkbox" id="sgPackSeq" ${SG.lora.pack_sequences ? "checked" : ""}> Pack sequences (faster)</label>
               ${ALL_MODS.map(m => `<label class="small"><input type="checkbox" data-mod="${m}" ${SG.lora.target_modules.includes(m) ? "checked" : ""}> ${m}</label>`).join("")}
             </div>
-          </details>` : `
+          </details>` : SG.mode === "full_ft" ? `
+          <div class="sg-row">
+            <label class="small">Run name <input id="sgFftName" value="${esc(SG.fullFt.name)}" style="width:130px"></label>
+            <label class="small">Optimizer
+              <select id="sgFftMode">
+                <option value="apollo_mini" ${SG.fullFt.mode === "apollo_mini" ? "selected" : ""}>APOLLO-Mini (default)</option>
+                <option value="apollo" ${SG.fullFt.mode === "apollo" ? "selected" : ""}>APOLLO</option>
+                <option value="galore" ${SG.fullFt.mode === "galore" ? "selected" : ""}>GaLore</option>
+                <option value="adalomo" ${SG.fullFt.mode === "adalomo" ? "selected" : ""}>AdaLOMO</option>
+                <option value="relora" ${SG.fullFt.mode === "relora" ? "selected" : ""}>ReLoRA</option>
+              </select>
+            </label>
+            <label class="small">LR <input id="sgFftLr" type="number" step="0.00001" value="${SG.fullFt.learning_rate}" style="width:95px"></label>
+            <label class="small">Passes <input id="sgFftEp" type="number" min="1" max="10" value="${SG.fullFt.epochs}" style="width:55px"></label>
+            <span class="grow"></span>
+            <button class="primary" id="sgRunBtn" ${!SG.sources.length || SG.runningJid ? "disabled" : ""}>Start full-param FT</button>
+          </div>
+          <p class="sg-help">Memory-efficient full-parameter fine-tuning (SFT/CPT) via <code>/surgery/full-ft/train</code>.</p>` : SG.mode === "align" ? `
+          <div class="sg-row">
+            <label class="small">Run name <input id="sgAlName" value="${esc(SG.align.name)}" style="width:130px"></label>
+            <label class="small">Method
+              <select id="sgAlMethod">
+                <option value="orpo" ${SG.align.method === "orpo" ? "selected" : ""}>ORPO (default, ref-free)</option>
+                <option value="simpo" ${SG.align.method === "simpo" ? "selected" : ""}>SimPO</option>
+                <option value="dpo" ${SG.align.method === "dpo" ? "selected" : ""}>DPO</option>
+                <option value="dr_grpo" ${SG.align.method === "dr_grpo" ? "selected" : ""}>Dr. GRPO (RLVR)</option>
+                <option value="grpo" ${SG.align.method === "grpo" ? "selected" : ""}>GRPO</option>
+              </select>
+            </label>
+            <label class="small">LR <input id="sgAlLr" type="number" step="0.00001" value="${SG.align.learning_rate}" style="width:95px"></label>
+            <span class="grow"></span>
+            <button class="primary" id="sgRunBtn" ${SG.runningJid ? "disabled" : ""}>Run alignment / RL</button>
+          </div>
+          <label class="small muted" style="display:block;margin-top:6px">Preference / RL prompts JSON</label>
+          <textarea id="sgAlData" rows="3" style="width:100%;font-family:var(--mono);font-size:11px">${esc(SG.align.dataJson)}</textarea>` : SG.mode === "mm" ? `
+          <div class="sg-row">
+            <label class="small">Adapter name <input id="sgMmName" value="${esc(SG.mm.name)}" style="width:130px"></label>
+            <label class="small">Steps <input id="sgMmSteps" type="number" min="1" max="100" value="${SG.mm.steps}" style="width:60px"></label>
+            <label class="small"><input type="checkbox" id="sgMmVis" ${SG.mm.train_vision ? "checked" : ""}> Train ViT blocks</label>
+            <button class="sm" id="sgMmProbe">Inspect mmproj</button>
+            <span class="grow"></span>
+            <button class="primary" id="sgRunBtn" ${SG.runningJid ? "disabled" : ""}>Train mmproj adapter</button>
+          </div>
+          ${SG.mm.info ? `<div class="sg-preview small">${SG.mm.info.found ? `Found <b>${esc(SG.mm.info.mmproj_path || "")}</b> (${SG.mm.info.vision_tensors || 0} vision tensors, ${esc(SG.mm.info.projector_type || "")})` : `No companion mmproj found (${esc(SG.mm.info.error || "add mmproj*.gguf beside model")})`}</div>` : ""}` : `
           <div class="sg-row">
             <label class="small">Edit name <input id="sgSurgName" value="${esc(SG.surg.name)}" style="width:150px"></label>
             <label class="small">Max fixes <input id="sgSurgMax" type="number" min="1" max="256" value="${SG.surg.max_fixes}" style="width:65px"></label>
@@ -847,6 +900,9 @@
     };
 
     if (el("sgModeLora")) el("sgModeLora").onclick = () => { SG.mode = "lora"; render(); };
+    if (el("sgModeFft")) el("sgModeFft").onclick = () => { SG.mode = "full_ft"; render(); };
+    if (el("sgModeAlign")) el("sgModeAlign").onclick = () => { SG.mode = "align"; render(); };
+    if (el("sgModeMm")) el("sgModeMm").onclick = () => { SG.mode = "mm"; render(); };
     if (el("sgModeSurg")) el("sgModeSurg").onclick = () => { SG.mode = "surgical"; render(); };
 
     // Sync form inputs into SG state
@@ -904,6 +960,23 @@
     syncField("sgPrefCache", SG.lora, "prefix_cache_mb", true);
     syncField("sgNeft", SG.lora, "neftune_alpha", true);
     syncField("sgQat", SG.lora, "qat_ste_ratio", true);
+    syncField("sgKlEvery", SG.lora, "kl_every", true);
+    if (el("sgPackSeq")) el("sgPackSeq").onchange = e => SG.lora.pack_sequences = e.target.checked;
+    syncField("sgFftName", SG.fullFt, "name");
+    syncField("sgFftMode", SG.fullFt, "mode");
+    syncField("sgFftLr", SG.fullFt, "learning_rate", true);
+    syncField("sgFftEp", SG.fullFt, "epochs", true);
+    syncField("sgAlName", SG.align, "name");
+    syncField("sgAlMethod", SG.align, "method");
+    syncField("sgAlLr", SG.align, "learning_rate", true);
+    if (el("sgAlData")) el("sgAlData").oninput = e => SG.align.dataJson = e.target.value;
+    syncField("sgMmName", SG.mm, "name");
+    syncField("sgMmSteps", SG.mm, "steps", true);
+    if (el("sgMmVis")) el("sgMmVis").onchange = e => SG.mm.train_vision = e.target.checked;
+    if (el("sgMmProbe")) el("sgMmProbe").onclick = async () => {
+      try { SG.mm.info = await api("GET", wsUrl("/mmproj/info")); render(); }
+      catch (e) { toast(e.message, true); }
+    };
     syncField("sgLoraDtype", SG.lora, "export_dtype");
     if (el("sgAdaptKl")) el("sgAdaptKl").onchange = e => SG.lora.adaptive_kl = e.target.checked;
     if (el("sgProtectNorm")) el("sgProtectNorm").onchange = e => SG.lora.protect_normal = e.target.checked;
@@ -975,7 +1048,9 @@
     };
 
     if (el("sgRunBtn")) el("sgRunBtn").onclick = async () => {
-      if (!SG.sources.length) return toast("Add at least one dataset first.", true);
+      if ((SG.mode === "lora" || SG.mode === "surgical" || SG.mode === "full_ft") && !SG.sources.length) {
+        return toast("Add at least one dataset first.", true);
+      }
       SG.history = [];
       SG.lastSurgical = null;
       const mixture = {
@@ -990,6 +1065,27 @@
           });
           await refreshSaved();
           toast("LoRA adapter saved!");
+        } else if (SG.mode === "full_ft") {
+          await streamJob(wsUrl("/surgery/full-ft/train"), { mixture, config: SG.fullFt, hf_token: SG.hfToken || null }, ev => {
+            if (ev.kind === "train_step") SG.history.push(ev);
+          });
+          toast("Full-parameter FT finished!");
+        } else if (SG.mode === "align") {
+          const parsed = JSON.parse(SG.align.dataJson || "[]");
+          const isRl = SG.align.method === "dr_grpo" || SG.align.method === "grpo";
+          const ep = isRl ? "/surgery/rl/grpo" : "/surgery/align/train";
+          const payload = isRl
+            ? { rl_prompts: parsed, config: { name: SG.align.name, variant: SG.align.method, learning_rate: SG.align.learning_rate } }
+            : { preference_data: parsed, config: { name: SG.align.name, method: SG.align.method, learning_rate: SG.align.learning_rate } };
+          await streamJob(wsUrl(ep), payload, ev => {
+            if (ev.kind === "train_step") SG.history.push(ev);
+          });
+          toast(`Alignment (${SG.align.method}) finished!`);
+        } else if (SG.mode === "mm") {
+          await streamJob(wsUrl("/surgery/mmproj/train"), { pairs: [], config: SG.mm }, ev => {
+            if (ev.kind === "train_step") SG.history.push(ev);
+          });
+          toast("Multimodal mmproj training finished!");
         } else {
           const opts = { ...SG.surg, layer: SG.surg.layer.trim() === "" ? null : Number(SG.surg.layer) };
           SG.lastSurgical = await streamJob(wsUrl("/surgery/surgical/run"), { mixture, options: opts, hf_token: SG.hfToken || null });

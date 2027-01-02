@@ -171,30 +171,89 @@ def _events(port, payload):
         conn.close()
 
 
+def _discover_mmproj(model: Path) -> Path | None:
+    """Locate a companion mmproj*.gguf next to the language model when multimodal messages are sent."""
+    if not model.parent.is_dir():
+        return None
+    cands = sorted(p for p in model.parent.glob("*.gguf") if "mmproj" in p.name.lower())
+    return cands[0] if cands else None
+
+
+def _has_multimodal_content(messages: list[dict]) -> bool:
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "input_audio", "image", "audio") for p in c):
+            return True
+    return False
+
+
+def _valid_message_content(content) -> bool:
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list) and content:
+        return all(isinstance(p, dict) and isinstance(p.get("type"), str) for p in content)
+    return False
+
+
+def _nonempty_user_content(content) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for p in content:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text" and str(p.get("text") or "").strip():
+                return True
+            if p.get("type") in ("image_url", "input_audio", "image", "audio"):
+                return True
+    return False
+
+
 def chat(ws, messages, max_new=256, temperature=0.0, top_p=0.8, top_k=20, seed=0, thinking=False,
-         which="edited", emit=None, cancel=None, log=print, *, path=None, ctx=4096):
-    """Stream one text turn from a workspace or call chat(None, messages, path=...) for a local file."""
-    if (not messages or not all(isinstance(m, dict) and m.get("role") in ("system", "user", "assistant")
-                                and isinstance(m.get("content"), str) for m in messages)
-            or messages[-1]["role"] != "user" or not messages[-1]["content"].strip()):
-        raise ValueError("Enter a text message from the user")
+         which="edited", emit=None, cancel=None, log=print, *, path=None, ctx=4096,
+         mmproj=None, grammar: str | None = None, json_schema: dict | None = None,
+         mirostat: int = 0, mirostat_tau: float = 5.0, mirostat_eta: float = 0.1,
+         tools: list[dict] | None = None, no_repack="auto", gpu_layers: int = 0):
+    """Stream one text/multimodal turn from a workspace or local GGUF with optional grammar, Mirostat & tools (Bug B13 fix)."""
+    if (not messages or not all(isinstance(m, dict) and m.get("role") in ("system", "user", "assistant", "tool")
+                                and _valid_message_content(m.get("content")) for m in messages)
+            or messages[-1]["role"] != "user" or not _nonempty_user_content(messages[-1]["content"])):
+        raise ValueError("Enter a text or multimodal message from the user")
     ctx, max_new = int(ctx), int(max_new)
     if not 0 < max_new < ctx:
         raise ValueError("The reply token limit must be positive and smaller than the context size")
-    payload = {"messages": [{"role": m["role"], "content": m["content"]} for m in messages],
-               "max_tokens": max_new, "temperature": float(temperature), "top_p": float(top_p),
-               "top_k": int(top_k), "seed": int(seed), "chat_template_kwargs": {"enable_thinking": bool(thinking)},
-               "stream": True, "stream_options": {"include_usage": True}}
+    eff_grammar = grammar
+    if eff_grammar is None and json_schema is not None:
+        import grammar_core as gc_mod
+        eff_grammar = gc_mod.json_schema_to_gbnf(json_schema)
+    payload: dict = {
+        "messages": [dict(m) for m in messages],
+        "max_tokens": max_new, "temperature": float(temperature), "top_p": float(top_p),
+        "top_k": int(top_k), "seed": int(seed), "chat_template_kwargs": {"enable_thinking": bool(thinking)},
+        "stream": True, "stream_options": {"include_usage": True},
+    }
+    if eff_grammar:
+        payload["grammar"] = str(eff_grammar)
+    if int(mirostat or 0) in (1, 2):
+        payload["mirostat"] = int(mirostat)
+        payload["mirostat_tau"] = float(mirostat_tau)
+        payload["mirostat_eta"] = float(mirostat_eta)
+    if tools:
+        payload["tools"] = list(tools)
     cancel = cancel if cancel is not None else threading.Event()
     started = time.monotonic()
     reply, reasoning = [], []
+    tool_calls_by_idx: dict[int, dict] = {}
     reason, count = "stop", None
+    eff_mmproj = mmproj
     if not cancel.is_set():
         exe = ic.find_llama_server()
         model = _model_path(ws, path, which, log)
+        if eff_mmproj is None and _has_multimodal_content(messages):
+            eff_mmproj = _discover_mmproj(model)
     if not cancel.is_set():
         try:
-            with _server(exe, model, ctx, cancel, log) as port:
+            with _server(exe, model, ctx, cancel, log, no_repack=no_repack, gpu_layers=gpu_layers, mmproj=eff_mmproj) as port:
                 if port is not None and not cancel.is_set():
                     log("Generating with the model's llama.cpp chat template…")
                     with contextlib.closing(_events(port, payload)) as events:
@@ -219,13 +278,28 @@ def chat(ws, messages, max_new=256, temperature=0.0, top_p=0.8, top_k=20, seed=0
                                 reply.append(text)
                                 if emit:
                                     emit({"text": text})
+                            tc_deltas = delta.get("tool_calls")
+                            if isinstance(tc_deltas, list):
+                                for tc_item in tc_deltas:
+                                    idx = int(tc_item.get("index", 0))
+                                    slot = tool_calls_by_idx.setdefault(idx, {"id": tc_item.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}})
+                                    if tc_item.get("id"):
+                                        slot["id"] = tc_item["id"]
+                                    fn_d = tc_item.get("function") or {}
+                                    if fn_d.get("name"):
+                                        slot["function"]["name"] += str(fn_d["name"])
+                                    if fn_d.get("arguments"):
+                                        slot["function"]["arguments"] += str(fn_d["arguments"])
         except (OSError, http.client.HTTPException, RuntimeError) as e:
             if not cancel.is_set():
                 raise RuntimeError(f"Native chat failed. {e}") from e
     stopped = cancel.is_set()
     seconds = round(time.monotonic() - started, 2)
     log(f"Native chat {'stopped' if stopped else 'finished'} in {seconds:g} seconds")
-    return {"engine": "llama", "reply": "".join(reply), "reasoning": "".join(reasoning),
-            "weights": "original" if path is not None else which,
-            "timing": {"n_gen": count, "seconds": seconds},
-            "finish_reason": "cancelled" if stopped else reason, "stopped": stopped}
+    out = {"engine": "llama", "reply": "".join(reply), "reasoning": "".join(reasoning),
+           "weights": "original" if path is not None else which,
+           "timing": {"n_gen": count, "seconds": seconds},
+           "finish_reason": "cancelled" if stopped else reason, "stopped": stopped}
+    if tool_calls_by_idx:
+        out["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+    return out

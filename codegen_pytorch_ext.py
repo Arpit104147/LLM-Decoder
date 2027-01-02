@@ -251,6 +251,98 @@ class UniversalForCausalLM(nn.Module):
             nxt = torch.argmax(self.forward(cur)[:, -1, :], dim=-1, keepdim=True)
             cur = torch.cat([cur, nxt], dim=-1)
         return cur
+
+    @classmethod
+    def load_gguf_weights(cls, path: str, config: UniversalConfig | None = None) -> "UniversalForCausalLM":
+        """Load matching checkpoint tensors directly from a GGUF file (Bug B5 fix)."""
+        import numpy as np
+        import gguf
+        from gguf.quants import dequantize
+
+        reader = gguf.GGUFReader(str(path))
+        by_name = {t.name: t for t in reader.tensors}
+        cfg = config or UniversalConfig()
+        if config is None:
+            # Infer MoE / layer dimensions from GGUF when present
+            if "token_embd.weight" in by_name:
+                sh = [int(x) for x in reversed(by_name["token_embd.weight"].shape)]
+                if len(sh) == 2:
+                    cfg.vocab_size, cfg.hidden_size = sh[0], sh[1]
+            blk_ids = [int(k.split(".")[1]) for k in by_name if k.startswith("blk.") and k.split(".")[1].isdigit()]
+            if blk_ids:
+                cfg.num_hidden_layers = max(blk_ids) + 1
+            for k, t in by_name.items():
+                if k.endswith(".ffn_gate_inp.weight"):
+                    sh = [int(x) for x in reversed(t.shape)]
+                    if len(sh) == 2:
+                        cfg.num_experts = sh[0]
+                        break
+        model = cls(cfg)
+        sd = model.state_dict()
+        loaded: list[str] = []
+        skipped: list[str] = []
+
+        def _deq(t) -> torch.Tensor:
+            raw = t.data
+            try:
+                arr = dequantize(raw, t.tensor_type)
+            except Exception:
+                arr = np.asarray(raw, dtype=np.float32)
+            arr = np.array(arr, dtype=np.float32, copy=True)
+            expected = tuple(int(x) for x in reversed(t.shape))
+            if arr.shape != expected and arr.size == int(np.prod(expected)):
+                arr = arr.reshape(expected)
+            return torch.from_numpy(np.ascontiguousarray(arr))
+
+        def _try_copy(gn: str, target_key: str) -> bool:
+            if gn not in by_name or target_key not in sd:
+                return False
+            ten = _deq(by_name[gn])
+            if tuple(ten.shape) != tuple(sd[target_key].shape):
+                skipped.append(f"{gn}->{target_key} (shape {tuple(ten.shape)} != {tuple(sd[target_key].shape)})")
+                return False
+            sd[target_key].copy_(ten.to(dtype=sd[target_key].dtype, device=sd[target_key].device))
+            loaded.append(target_key)
+            return True
+
+        with torch.no_grad():
+            emb_ok = _try_copy("token_embd.weight", "embed_tokens.weight")
+            _try_copy("output_norm.weight", "final_norm.weight")
+            if not _try_copy("output.weight", "lm_head.weight") and emb_ok:
+                if tuple(sd["lm_head.weight"].shape) == tuple(sd["embed_tokens.weight"].shape):
+                    sd["lm_head.weight"].copy_(sd["embed_tokens.weight"])
+                    loaded.append("lm_head.weight (tied)")
+            for li in range(cfg.num_hidden_layers):
+                _try_copy(f"blk.{li}.attn_norm.weight", f"norms.{li}.weight")
+                _try_copy(f"blk.{li}.ffn_gate_inp.weight", f"ffns.{li}.gate.weight")
+                _try_copy(f"blk.{li}.ffn_gate_exps.weight", f"ffns.{li}.w_gate")
+                _try_copy(f"blk.{li}.ffn_up_exps.weight", f"ffns.{li}.w_up")
+                _try_copy(f"blk.{li}.ffn_down_exps.weight", f"ffns.{li}.w_down")
+                _try_copy(f"blk.{li}.ffn_gate.weight", f"ffns.{li}.0.weight")
+                _try_copy(f"blk.{li}.ffn_down.weight", f"ffns.{li}.2.weight")
+                _try_copy(f"blk.{li}.attn_q.weight", f"mixers.{li}.w_q.weight")
+                _try_copy(f"blk.{li}.attn_output.weight", f"mixers.{li}.w_o.weight")
+        model.load_info = {"loaded": loaded, "skipped": skipped, "total_gguf_tensors": len(by_name)}
+        return model
+
+
+def cli_main() -> None:
+    import sys
+    if len(sys.argv) < 2:
+        print("Usage: python model_pytorch.py <model.gguf> [max_new_tokens]")
+        return
+    gp = sys.argv[1]
+    n_new = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+    m = UniversalForCausalLM.load_gguf_weights(gp)
+    m.eval()
+    print(f"Loaded {len(m.load_info['loaded'])} tensor(s) from {gp} ({len(m.load_info['skipped'])} shape-skipped).")
+    ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    out = m.generate(ids, max_new_tokens=n_new)
+    print("Generated token ids:", out[0].tolist())
+
+
+if __name__ == "__main__":
+    cli_main()
 '''
 
 

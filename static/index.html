@@ -354,6 +354,8 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
     <div class="brand">LLM Decoder<span>gguf</span></div>
     <button class="open" onclick="showHome()">Open model…</button>
     <button class="open" style="margin-top:-6px" onclick="openStudy(null)">Study a model…</button>
+    <button class="open" style="margin-top:-6px" onclick="importAnyModel()">Import HF/AWQ/MLX/EXL2…</button>
+    <button class="open" style="margin-top:-6px" onclick="createScratchModel()">Create scratch model…</button>
     <h4>Workspaces</h4>
     <div class="wslist" id="wslist"></div>
     <button class="open hidden" id="quitApp" style="margin-top:8px">Quit app</button>
@@ -487,14 +489,27 @@ table.lp button.sm { min-height: 20px; padding: 0 6px; font-size: 11px; }
             <div class="conv" id="chConv"></div>
             <div class="composer">
               <textarea id="chIn" placeholder="Message the model…  (Enter to send, Shift+Enter for a new line)" spellcheck="false"></textarea>
-              <div class="row">
+              <div class="row" style="flex-wrap:wrap">
                 <label class="row" style="gap:4px">Max tokens <input type="number" id="chMax" min="1" max="2048" value="200"></label>
                 <label class="row" style="gap:4px" title="0 = always pick the most likely token (repeatable)">Temperature <input type="number" id="chTemp" min="0" max="2" step="0.1" value="0"></label>
                 <label class="row" style="gap:4px;cursor:pointer"><input type="checkbox" id="chThink"> Thinking</label>
+                <label class="row" style="gap:4px">Constraint
+                  <select id="chConstraint" style="font-size:11px" onchange="if($('#chConstraintVal'))$('#chConstraintVal').classList.toggle('hidden',!(this.value==='json_schema'||this.value==='gbnf'))">
+                    <option value="off">Off</option>
+                    <option value="json_schema">JSON Schema</option>
+                    <option value="gbnf">GBNF</option>
+                    <option value="mirostat2">Mirostat v2</option>
+                  </select>
+                </label>
+                <input id="chAttach" type="file" accept="image/*,audio/*" style="display:none" onchange="onChatAttach(this)">
+                <button class="sm" type="button" onclick="$('#chAttach').click()">Attach Image/Audio</button>
+                <label class="row" style="gap:4px;cursor:pointer"><input type="checkbox" id="chAgent"> Tools &amp; MCP Agent</label>
+                <button class="sm" type="button" onclick="openMcpServers()">MCP…</button>
                 <span class="grow"></span>
                 <button id="chStop" class="hidden">Stop</button>
                 <button class="primary" id="chSend">Send</button>
               </div>
+              <input id="chConstraintVal" class="hidden" placeholder='{"type":"object","properties":{"answer":{"type":"string"}}}' style="width:100%;margin-top:4px;font-family:var(--mono);font-size:11px">
             </div>
           </div>
           <div class="panel"><div class="insp" id="chInsp"></div></div>
@@ -1650,17 +1665,70 @@ async function openTrace(id) {
     $("#chWeights").value = t.weights; renderConv(); renderInsp();
   } catch (e) { toast(e.message, true); }
 }
+async function importAnyModel() {
+  const src = prompt("Local folder path for Hugging Face / AutoAWQ / Apple MLX / EXL2 model:");
+  if (!src || !src.trim()) return;
+  try {
+    const r = await api("POST", "/api/import/convert", { src_path: src.trim() });
+    toast(`Conversion started (job ${r.job})`);
+  } catch (e) { toast(e.message, true); }
+}
+async function createScratchModel() {
+  const name = prompt("New scratch GGUF model name:", "scratch_tiny");
+  if (!name || !name.trim()) return;
+  const arch = prompt("Architecture (llama / qwen2 / gemma3):", "llama") || "llama";
+  try {
+    const r = await api("POST", "/api/models/create-scratch", { spec: { name: name.trim(), arch: arch.trim() } });
+    toast(`Creating scratch model (job ${r.job})`);
+  } catch (e) { toast(e.message, true); }
+}
+function onChatAttach(inp) {
+  const f = inp.files && inp.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { C.pendingAttachment = { mime: f.type || "image/png", dataUrl: String(rd.result || ""), name: f.name }; toast(`Attached ${f.name}`); };
+  rd.readAsDataURL(f);
+}
+async function openMcpServers() {
+  try {
+    const srvs = await api("GET", "/api/mcp/servers");
+    const msg = `Configured MCP servers: ${srvs.length}. Enter "name|command" or leave blank to close.`;
+    const line = prompt(msg, "");
+    if (!line || !line.includes("|")) return;
+    const [name, command] = line.split("|", 2);
+    await api("POST", "/api/mcp/servers", { name: name.trim(), command: command.trim(), transport: "stdio" });
+    toast(`Saved MCP server ${name.trim()}`);
+  } catch (e) { toast(e.message, true); }
+}
 async function sendChat() {
   const text = $("#chIn").value.trim();
-  if (!text || C.busy || !chatReady()) return;
-  C.messages.push({ role: "user", content: text }); $("#chIn").value = "";
+  if ((!text && !C.pendingAttachment) || C.busy || !chatReady()) return;
+  let userContent = text;
+  if (C.pendingAttachment) {
+    const att = C.pendingAttachment;
+    userContent = [];
+    if (text) userContent.push({ type: "text", text });
+    if ((att.mime || "").startsWith("audio/")) {
+      userContent.push({ type: "input_audio", input_audio: { data: att.dataUrl.split(",")[1] || "", format: (att.mime.split("/")[1] || "wav") } });
+    } else {
+      userContent.push({ type: "image_url", image_url: { url: att.dataUrl } });
+    }
+    C.pendingAttachment = null;
+  }
+  C.messages.push({ role: "user", content: userContent }); $("#chIn").value = "";
   C.busy = true; C.live = []; C.liveLog = "Starting…"; C.hl = null;
   $("#chSend").disabled = true; $("#chStop").classList.remove("hidden");
   renderConv();
+  const cMode = $("#chConstraint") ? $("#chConstraint").value : "off";
+  const cVal = $("#chConstraintVal") ? $("#chConstraintVal").value.trim() : "";
   const body = { messages: C.messages, max_tokens: +$("#chMax").value || 200, temperature: +$("#chTemp").value || 0,
     thinking: $("#chThink").checked, weights: $("#chWeights").value, engine: C.engine };
+  if (cMode === "json_schema" && cVal) { try { body.json_schema = JSON.parse(cVal); } catch (e) { toast("Invalid JSON Schema", true); } }
+  if (cMode === "gbnf" && cVal) body.grammar = cVal;
+  if (cMode === "mirostat2") body.mirostat = 2;
+  const useAgent = !!($("#chAgent") && $("#chAgent").checked);
   try {
-    C.jid = (await api("POST", wsUrl("/chat"), body)).job;
+    C.jid = (await api("POST", wsUrl(useAgent ? "/chat/agent" : "/chat"), body)).job;
     let since = 0, ss = 0;
     while (true) {
       const j = await api("GET", `/api/jobs/${C.jid}?since=${since}&ssince=${ss}`);

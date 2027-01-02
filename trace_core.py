@@ -797,6 +797,58 @@ def _cpu_dot_input(x, qtype):
     return result.reshape(x.shape)
 
 
+_LIBC_HANDLE = None
+_LIBC_PROBED = False
+
+
+def _get_libc():
+    global _LIBC_HANDLE, _LIBC_PROBED
+    if _LIBC_PROBED:
+        return _LIBC_HANDLE
+    _LIBC_PROBED = True
+    try:
+        import ctypes, sys
+        if sys.platform.startswith("linux"):
+            _LIBC_HANDLE = ctypes.CDLL("libc.so.6")
+            if hasattr(_LIBC_HANDLE, "malloc_trim"):
+                _LIBC_HANDLE.malloc_trim.argtypes = [ctypes.c_size_t]
+                _LIBC_HANDLE.malloc_trim.restype = ctypes.c_int
+            if hasattr(_LIBC_HANDLE, "madvise"):
+                _LIBC_HANDLE.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                _LIBC_HANDLE.madvise.restype = ctypes.c_int
+    except Exception:
+        _LIBC_HANDLE = None
+    return _LIBC_HANDLE
+
+
+def _trim_os_memory() -> bool:
+    """Release unused glibc heap arenas back to the OS on Linux (safe no-op elsewhere; Bug B9/S10 fix)."""
+    libc = _get_libc()
+    if libc is None or not hasattr(libc, "malloc_trim"):
+        return False
+    try:
+        return bool(libc.malloc_trim(0))
+    except Exception:
+        return False
+
+
+def _madvise_dontneed_array(arr) -> bool:
+    """Drop clean read-only mmap pages strictly inside page-aligned bounds (zero data loss; Bug B9/S10 fix)."""
+    libc = _get_libc()
+    if libc is None or not hasattr(libc, "madvise"):
+        return False
+    try:
+        lo, hi = np.byte_bounds(arr)
+        page = 4096
+        a0 = ((lo + page - 1) // page) * page
+        a1 = (hi // page) * page
+        if a1 - a0 >= 4 * 1024 * 1024:
+            return libc.madvise(a0, a1 - a0, 4) == 0  # MADV_DONTNEED = 4
+    except Exception:
+        return False
+    return False
+
+
 class LazyWeights:
     def __init__(self, ot, names, shapes, pending=None, pinned=None, budget=None, cpu_dot=False, retain_cache=False):
         self.ot, self.names, self.shapes = ot, set(names), shapes
@@ -830,9 +882,15 @@ class LazyWeights:
             # A dense model reads the same matrices in the same order each
             # token. LRU would evict them in that order before each reuse.
             return arr
+        # Keep evicted counter so glibc malloc_trim runs every 16 evictions without syscall overhead
+        n_ev = 0
         while self.cache and self.used + arr.nbytes > self.budget:
             old = self.cache.pop(next(iter(self.cache)))
             self.used -= old.nbytes
+            n_ev += 1
+        self._evict_total = getattr(self, "_evict_total", 0) + n_ev
+        if n_ev and (self._evict_total // 16) != ((self._evict_total - n_ev) // 16):
+            _trim_os_memory()
         self.cache[key] = arr
         self.used += arr.nbytes
         return arr
@@ -861,6 +919,8 @@ class LazyWeights:
             return arr
         t = self.ot[name]
         arr = self._decode(t, t.data).reshape(shape)
+        if getattr(t.data, "nbytes", 0) >= 8 * 1024 * 1024:
+            _madvise_dontneed_array(t.data)
         ed = self.pending.get(name)
         if ed:
             arr = core._apply_flat(arr.copy(), ed).astype(np.float32, copy=False)
@@ -954,11 +1014,16 @@ class LazyRowMatrix:
         x_in = dot_fn(xf, self.name) if dot_fn is not None else xf
         out = np.empty((x_in.shape[0], V), dtype=np.float32)
         rt = self.T.ot[self.name]
-        for v0 in range(0, V, tile_rows):
+        for ti, v0 in enumerate(range(0, V, tile_rows)):
             nr = min(tile_rows, V - v0)
             tile = np.asarray(core.tensor_tile(rt, v0, nr, 0, D), dtype=np.float32).reshape(nr, D)
             tile = self._apply_scales(self._apply_pending(v0, tile))
             out[:, v0:v0 + nr] = x_in @ tile.T
+            if ti > 0 and (ti % 16 == 0):
+                _trim_os_memory()
+        if getattr(rt.data, "nbytes", 0) >= 8 * 1024 * 1024:
+            _madvise_dontneed_array(rt.data)
+        _trim_os_memory()
         return out
 
 

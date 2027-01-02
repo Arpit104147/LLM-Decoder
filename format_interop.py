@@ -211,11 +211,110 @@ def hf_name_to_gguf(name: str) -> str | None:
     return None
 
 
-def import_hf_to_gguf(src_dir: str | Path, out_gguf: str | Path, *, log=print) -> dict[str, Any]:
-    """Convert a Hugging Face safetensors directory into a valid GGUF (exact HF->GGUF RoPE permutation)."""
+def _embed_tokenizer_json(w: GGUFWriter, src_dir: Path) -> bool:
+    """Embed Hugging Face tokenizer.json metadata into GGUF so trace_core & llama.cpp load it directly."""
+    tok_p = src_dir / "tokenizer.json"
+    if not tok_p.is_file():
+        return False
+    try:
+        td = json.loads(tok_p.read_text(encoding="utf-8"))
+        model_sec = td.get("model") or {}
+        vocab = model_sec.get("vocab") or {}
+        if not vocab:
+            return False
+        max_id = max(int(v) for v in vocab.values())
+        tokens = [""] * (max_id + 1)
+        for tok_s, tid in vocab.items():
+            tokens[int(tid)] = str(tok_s)
+        added = td.get("added_tokens") or []
+        ttypes = [1] * len(tokens)
+        for ad in added:
+            aid = int(ad.get("id", -1))
+            content = str(ad.get("content", ""))
+            if aid >= len(tokens):
+                ext = aid - len(tokens) + 1
+                tokens.extend([""] * ext)
+                ttypes.extend([1] * ext)
+            if 0 <= aid < len(tokens):
+                tokens[aid] = content
+                ttypes[aid] = 3 if ad.get("special") else 4
+        mtype = str(model_sec.get("type") or "BPE").lower()
+        gguf_tok_model = "gpt2" if "bpe" in mtype else ("llama" if "unigram" in mtype else "gpt2")
+        w.add_string("tokenizer.ggml.model", gguf_tok_model)
+        if gguf_tok_model == "gpt2":
+            w.add_string("tokenizer.ggml.pre", "default")
+        w.add_token_list(tokens)
+        w.add_token_types(ttypes)
+        merges_raw = model_sec.get("merges") or []
+        if merges_raw:
+            merges = [" ".join(m) if isinstance(m, list) else str(m) for m in merges_raw]
+            w.add_token_merges(merges)
+        tcfg_p = src_dir / "tokenizer_config.json"
+        if tcfg_p.is_file():
+            tcfg = json.loads(tcfg_p.read_text(encoding="utf-8"))
+            if isinstance(tcfg.get("bos_token"), str) and tcfg["bos_token"] in vocab:
+                w.add_bos_token_id(int(vocab[tcfg["bos_token"]]))
+            if isinstance(tcfg.get("eos_token"), str) and tcfg["eos_token"] in vocab:
+                w.add_eos_token_id(int(vocab[tcfg["eos_token"]]))
+            tmpl = tcfg.get("chat_template")
+            if isinstance(tmpl, str) and tmpl.strip():
+                w.add_chat_template(tmpl)
+        return True
+    except Exception:
+        return False
+
+
+def _unpack_safetensor_dict(sr: SafeTensorsReader, fmt: str, qcfg: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Unpack all linear weights (including AWQ, MLX, EXL2 packed groups) into FP32 tensors."""
+    keys = list(sr.keys())
+    key_set = set(keys)
+    out: dict[str, np.ndarray] = {}
+    consumed: set[str] = set()
+    gs = int(qcfg.get("group_size") or (32 if fmt == "exl2" else (64 if fmt == "mlx" else 128)))
+    bits = int(qcfg.get("bits") or 4)
+    for k in keys:
+        if k in consumed:
+            continue
+        if fmt == "awq" and k.endswith(".qweight"):
+            base = k[:-len(".qweight")]
+            kz, ks = f"{base}.qzeros", f"{base}.scales"
+            if kz in key_set and ks in key_set:
+                out[f"{base}.weight"] = unpack_awq_4bit(sr.get_tensor(k), sr.get_tensor(kz), sr.get_tensor(ks), group_size=gs)
+                consumed.update((k, kz, ks))
+                continue
+        if fmt == "mlx" and k.endswith(".weight"):
+            base = k[:-len(".weight")]
+            ks, kb = f"{base}.scales", f"{base}.biases"
+            if ks in key_set and kb in key_set:
+                out[k] = unpack_mlx_affine(sr.get_tensor(k), sr.get_tensor(ks), sr.get_tensor(kb), bits=bits, group_size=gs)
+                consumed.update((k, ks, kb))
+                continue
+        if fmt == "exl2" and k.endswith(".q_weight"):
+            base = k[:-len(".q_weight")]
+            ks = f"{base}.q_scale"
+            if ks in key_set:
+                out[f"{base}.weight"] = unpack_exl2_group(sr.get_tensor(k), sr.get_tensor(ks), bits=bits, group_size=gs)
+                consumed.update((k, ks))
+                continue
+        out[k] = sr.get_tensor(k).astype(np.float32)
+        consumed.add(k)
+    return out
+
+
+def import_any_to_gguf(src_dir: str | Path, out_gguf: str | Path, *, log=print) -> dict[str, Any]:
+    """Universal importer: HF safetensors, AutoAWQ, Apple MLX, or EXL2 -> valid GGUF with embedded tokenizer (Bug B6 fix)."""
     import torch
     d = Path(src_dir)
+    fmt = detect_model_format(d)
+    if fmt == "gguf":
+        if d.is_file():
+            return {"path": str(d), "format_detected": "gguf", "arch": "gguf", "tensors": 0, "tokenizer_embedded": False}
+        gfs = sorted(d.glob("*.gguf"))
+        if not gfs:
+            raise FileNotFoundError(f"No .gguf files in {d}")
+        return {"path": str(gfs[0]), "format_detected": "gguf", "arch": "gguf", "tensors": 0, "tokenizer_embedded": False}
     cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    qcfg = cfg.get("quantization_config") or cfg.get("quantization") or {}
     arch_raw = str(cfg.get("model_type") or "llama").lower()
     arch = "llama" if "llama" in arch_raw else ("qwen2" if "qwen2" in arch_raw else ("gemma3" if "gemma3" in arch_raw else arch_raw))
     rope_norm = arch in ("llama", "mistral3", "granite", "command-r", "glm4")
@@ -241,15 +340,16 @@ def import_hf_to_gguf(src_dir: str | Path, out_gguf: str | Path, *, log=print) -
     w.add_uint32(f"{arch}.context_length", int(cfg.get("max_position_embeddings") or 2048))
     w.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", float(cfg.get("rms_norm_eps") or 1e-5))
     w.add_float32(f"{arch}.rope.freq_base", float(cfg.get("rope_theta") or 10000.0))
+    tok_ok = _embed_tokenizer_json(w, d)
 
     n_written = 0
     for sf in sf_files:
         with SafeTensorsReader(sf) as sr:
-            for k in sr.keys():
+            unpacked = _unpack_safetensor_dict(sr, fmt, qcfg if isinstance(qcfg, dict) else {})
+            for k, arr in unpacked.items():
                 gn = hf_name_to_gguf(k)
                 if not gn:
                     continue
-                arr = sr.get_tensor(k).astype(np.float32)
                 if rope_norm and gn.endswith(".attn_q.weight"):
                     arr = lrc.permute_hf_to_gguf_rope(torch.from_numpy(arr), n_h, hd, n_rot).numpy()
                 elif rope_norm and gn.endswith(".attn_k.weight"):
@@ -260,8 +360,13 @@ def import_hf_to_gguf(src_dir: str | Path, out_gguf: str | Path, *, log=print) -
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    log(f"Converted {d.name} -> {out_p.name} ({n_written} tensors).")
-    return {"path": str(out_p), "arch": arch, "tensors": n_written}
+    log(f"Converted [{fmt}] {d.name} -> {out_p.name} ({n_written} tensors, tokenizer={'embedded' if tok_ok else 'none'}).")
+    return {"path": str(out_p), "format_detected": fmt, "arch": arch, "tensors": n_written, "tokenizer_embedded": tok_ok}
+
+
+def import_hf_to_gguf(src_dir: str | Path, out_gguf: str | Path, *, log=print) -> dict[str, Any]:
+    """Convert a Hugging Face / AWQ / MLX / EXL2 safetensors directory into a valid GGUF."""
+    return import_any_to_gguf(src_dir, out_gguf, log=log)
 
 
 def export_ws_to_safetensors(ws: str, out_dir: str | Path, *, log=print) -> dict[str, Any]:
