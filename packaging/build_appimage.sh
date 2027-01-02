@@ -30,7 +30,7 @@ find "$AD/usr" -type f \( -name '*.so' -o -name '*.so.*' -o -name "python$VER" \
     grep -vF "$AD/" | while read -r lib; do cp -Ln "$lib" "$AD/usr/lib/"; done || true
 
 echo "The app…"
-cp "$ROOT"/*.py "$ROOT/README.md" "$ROOT/GUIDE.md" "$ROOT/LICENSE" "$ROOT/requirements.txt" "$AD/usr/app/"
+cp "$ROOT"/*.py "$ROOT/README.md" "$ROOT/FEATURES.md" "$ROOT/CAPABILITY_AUDIT.md" "$ROOT/GUIDE.md" "$ROOT/LICENSE" "$ROOT/requirements.txt" "$AD/usr/app/"
 cp -r "$ROOT/static" "$AD/usr/app/static"
 if [ -d "$ROOT/kernels" ]; then
     cp -r "$ROOT/kernels" "$AD/usr/app/kernels"
