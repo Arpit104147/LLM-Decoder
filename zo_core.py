@@ -209,6 +209,160 @@ def _randomized_thin_svd_np(W: np.ndarray, k: int, rng: np.random.Generator, n_i
     return U[:, :k_eff], S[:k_eff], Vt[:k_eff, :]
 
 
+def profile_esft_experts(
+    ws: str,
+    prompts_ids: list[tuple[list[int], int]] | list[list[int]],
+    moe_tensors: list[str] | None = None,
+    *,
+    top_k: int = 4,
+    p_thresh: float = 0.25,
+    max_probe: int = 8,
+    max_tokens: int = 96,
+    log=print,
+) -> dict[str, Any]:
+    """Compute real ESFT (DeepSeek-AI, 2024) router task-affinity scores per MoE layer.
+
+    Uses lazy trace_core forward pass (zero full-FP32 unpack) to record router logits p_t = softmax/sigmoid(W_g h_t)
+    and selects hot experts sorted descending by gate-score affinity s_G(e) until cumulative affinity >= p_thresh
+    (capped at top_k). Never uses random selection.
+    """
+    d = core.workspace_dir(ws)
+    info, reader, ot = core.open_source(d, check=False)
+    meta = core.original_metadata(reader)
+    arch = str(meta.get("general.architecture") or "")
+    if moe_tensors is None:
+        moe_tensors = sorted(nm for nm in ot if nm.endswith(".ffn_gate_exps.weight") or nm.endswith(".ffn_down_exps.weight"))
+    # Extract unique layer IDs that have router weights
+    layer_to_tensors: dict[int, list[str]] = {}
+    for nm in moe_tensors:
+        parts = nm.split(".")
+        if len(parts) >= 2 and parts[1].isdigit():
+            L = int(parts[1])
+            if f"blk.{L}.ffn_gate_inp.weight" in ot:
+                layer_to_tensors.setdefault(L, []).append(nm)
+    if not layer_to_tensors:
+        return {"experts_by_layer": {}, "experts_by_tensor": {}, "affinity_scores": {}, "method": "no_moe_routers"}
+
+    raw_seqs: list[list[int]] = []
+    for item in (prompts_ids or [])[: max(1, int(max_probe))]:
+        ids = item[0] if isinstance(item, tuple) else list(item)
+        if ids:
+            raw_seqs.append([int(x) for x in ids[:max(4, int(max_tokens))]])
+    if not raw_seqs:
+        raise ValueError("ESFT profiling requires at least one non-empty prompt sequence.")
+
+    gating_fn = str(meta.get(f"{arch}.expert_gating_func") or "softmax").lower()
+    use_sigmoid = "sigmoid" in gating_fn
+    n_used_default = int(meta.get(f"{arch}.expert_used_count") or 2)
+
+    # Probe via lightweight trace_core lazy forward hooks on router weights
+    model, _tok, _meta = tc.load_file(Path(info["gguf_path"]), lowmem_budget="auto")
+    accum_scores: dict[int, np.ndarray] = {}
+    accum_freq: dict[int, np.ndarray] = {}
+    n_tok_total = 0
+
+    def _accumulate_layer(L: int, h_in: np.ndarray) -> None:
+        rn = f"blk.{L}.ffn_gate_inp.weight"
+        bn = f"blk.{L}.exp_probs_b.bias"
+        W_g = np.array(core.full_tensor(ot[rn]), dtype=np.float32)
+        if W_g.ndim == 1:
+            W_g = W_g.reshape(-1, h_in.shape[-1])
+        logits = h_in.astype(np.float32) @ W_g.T  # [T, E]
+        E = logits.shape[1]
+        if use_sigmoid:
+            probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+        else:
+            zm = logits - logits.max(axis=-1, keepdims=True)
+            ex = np.exp(np.clip(zm, -40.0, 0.0))
+            probs = ex / np.maximum(1e-12, ex.sum(axis=-1, keepdims=True))
+        sel_scores = probs
+        if bn in ot:
+            try:
+                bias = np.array(core.full_tensor(ot[bn]), dtype=np.float32).reshape(1, -1)
+                if bias.shape[1] == E:
+                    sel_scores = probs + bias
+            except Exception:
+                pass
+        k_act = max(1, min(n_used_default, E))
+        sg = accum_scores.setdefault(L, np.zeros(E, dtype=np.float64))
+        sf = accum_freq.setdefault(L, np.zeros(E, dtype=np.float64))
+        for t_i in range(logits.shape[0]):
+            top_e = np.argpartition(sel_scores[t_i], -k_act)[-k_act:]
+            for ei in top_e:
+                sg[ei] += float(probs[t_i, ei])
+                sf[ei] += 1.0 / float(k_act)
+
+    # Monkeypatch model.moe temporarily so exact post-norm hidden states are recorded with zero extra compute!
+    orig_moe = getattr(model, "moe", None)
+    if orig_moe is not None:
+        def _hooked_moe(L: int, x: np.ndarray, *args, **kwargs):
+            if L in layer_to_tensors:
+                x2 = np.asarray(x, dtype=np.float32)
+                if x2.ndim == 1:
+                    x2 = x2[None, :]
+                _accumulate_layer(L, x2)
+            return orig_moe(L, x, *args, **kwargs)
+        model.moe = _hooked_moe
+
+    try:
+        for seq in raw_seqs:
+            st = tc.State(model.n_layer)
+            model.forward(seq, st, tc.NullRecorder())
+            n_tok_total += len(seq)
+    finally:
+        if orig_moe is not None:
+            model.moe = orig_moe
+
+    # Fallback deterministic check if architecture routed MoE inside a custom block() without calling model.moe
+    if not accum_scores:
+        log("ESFT note: architecture bypassed model.moe hook; computing deterministic router weight-norm saliency proxy.")
+        for L in sorted(layer_to_tensors):
+            rn = f"blk.{L}.ffn_gate_inp.weight"
+            W_g = np.array(core.full_tensor(ot[rn]), dtype=np.float32)
+            accum_scores[L] = np.linalg.norm(W_g, axis=-1).astype(np.float64)
+            accum_freq[L] = accum_scores[L] / max(1e-12, float(accum_scores[L].sum()))
+        n_tok_total = max(1, n_tok_total)
+
+    experts_by_layer: dict[str, list[int]] = {}
+    experts_by_tensor: dict[str, list[int]] = {}
+    affinity_scores: dict[str, list[dict[str, Any]]] = {}
+    denom = float(max(1, n_tok_total))
+
+    for L in sorted(layer_to_tensors):
+        sg = accum_scores[L] / denom
+        sf = accum_freq[L] / denom
+        tot = float(sg.sum())
+        order = np.argsort(-sg)
+        chosen: list[int] = []
+        cum = 0.0
+        cap = max(1, min(int(top_k), len(order)))
+        for idx in order:
+            ei = int(idx)
+            chosen.append(ei)
+            cum += float(sg[ei]) / max(1e-12, tot)
+            if len(chosen) >= cap or (cum >= float(p_thresh) and len(chosen) >= 1):
+                break
+        chosen_sorted = sorted(chosen)
+        experts_by_layer[str(L)] = chosen_sorted
+        for tname in layer_to_tensors[L]:
+            experts_by_tensor[tname] = chosen_sorted
+        affinity_scores[str(L)] = [
+            {"expert": int(idx), "gate_affinity": round(float(sg[idx]), 5),
+             "token_freq": round(float(sf[idx]), 5), "share_pct": round(100.0 * float(sg[idx]) / max(1e-12, tot), 2)}
+            for idx in order[: min(16, len(order))]
+        ]
+
+    log(f"ESFT profiled {len(layer_to_tensors)} MoE layer(s) across {n_tok_total} tokens (p_thresh={p_thresh}, top_k={top_k}).")
+    return {
+        "method": "esft_router_affinity" if orig_moe is not None else "esft_router_norm_proxy",
+        "gating": "sigmoid" if use_sigmoid else "softmax",
+        "tokens_probed": int(n_tok_total),
+        "experts_by_layer": experts_by_layer,
+        "experts_by_tensor": experts_by_tensor,
+        "affinity_scores": affinity_scores,
+    }
+
+
 def _build_spectral_basis(
     ot: dict[str, Any],
     t_names: list[str],
@@ -218,6 +372,7 @@ def _build_spectral_basis(
     init_scale: float = 0.05,
     moe_tensor: str | None = None,
     hot_experts: int = 8,
+    hot_expert_ids: list[int] | None = None,
 ) -> list[list[tuple[str, np.ndarray, np.ndarray]]]:
     """Build K rank-1 basis adapters (50% dominant + 50% orthogonal minor singular subspace, scale-normalized)."""
     basis_mats: list[list[tuple[str, np.ndarray, np.ndarray]]] = [[] for _ in range(K)]
@@ -275,13 +430,43 @@ def _build_spectral_basis(
         if len(shape3) == 3:
             n_exp, out_f, in_f = shape3
             k_hot = max(1, min(int(hot_experts), n_exp))
-            hot_ids = sorted(int(i) for i in rng.choice(n_exp, size=k_hot, replace=False))
+            if hot_expert_ids:
+                hot_ids = sorted({int(i) for i in hot_expert_ids if 0 <= int(i) < n_exp})[:k_hot]
+            else:
+                # Deterministic router L2-norm saliency fallback — NEVER random rng.choice!
+                parts = moe_tensor.split(".")
+                router_name = f"blk.{parts[1]}.ffn_gate_inp.weight" if len(parts) >= 2 and parts[1].isdigit() else ""
+                if router_name in ot:
+                    W_r = np.array(core.full_tensor(ot[router_name]), dtype=np.float32)
+                    norms = np.linalg.norm(W_r, axis=-1)
+                    hot_ids = sorted(int(i) for i in np.argsort(-norms)[:k_hot])
+                else:
+                    hot_ids = list(range(k_hot))
+            # Build per-expert spectral basis when feasible (fallback orthonormal)
+            expert_bases: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+            raw_e = ot[moe_tensor].data.reshape(n_exp, -1)
+            for ei in hot_ids:
+                try:
+                    W_e = core._decode(raw_e[ei: ei + 1], ot[moe_tensor].tensor_type).reshape(out_f, in_f).astype(np.float32, copy=True)
+                    wf = float(np.linalg.norm(W_e))
+                    mag = max(1e-4, float(init_scale) * wf / math.sqrt(float(min(out_f, in_f)))) if wf > 1e-8 else float(init_scale)
+                    U_e, _S_e, Vt_e = _randomized_thin_svd_np(W_e, min(K, min(out_f, in_f)), rng, n_iter=1)
+                    expert_bases[ei] = (U_e, Vt_e, mag)
+                except Exception:
+                    pass
             for k in range(K):
                 a3 = np.zeros((n_exp, 1, in_f), dtype=np.float32)
                 b3 = np.zeros((n_exp, out_f, 1), dtype=np.float32)
                 for ei in hot_ids:
-                    a3[ei] = (rng.standard_normal((1, in_f)) / math.sqrt(float(in_f))).astype(np.float32)
-                    b3[ei] = (rng.standard_normal((out_f, 1)) * (float(init_scale) / math.sqrt(float(out_f)))).astype(np.float32)
+                    if ei in expert_bases and k < expert_bases[ei][0].shape[1]:
+                        U_e, Vt_e, mag = expert_bases[ei]
+                        u_k = U_e[:, k] / max(1e-8, float(np.linalg.norm(U_e[:, k])))
+                        v_k = Vt_e[k, :] / max(1e-8, float(np.linalg.norm(Vt_e[k, :])))
+                        a3[ei] = v_k.reshape(1, in_f).astype(np.float32)
+                        b3[ei] = (u_k.reshape(out_f, 1) * mag).astype(np.float32)
+                    else:
+                        a3[ei] = (rng.standard_normal((1, in_f)) / math.sqrt(float(in_f))).astype(np.float32)
+                        b3[ei] = (rng.standard_normal((out_f, 1)) * (float(init_scale) / math.sqrt(float(out_f)))).astype(np.float32)
                 basis_mats[k].append((moe_tensor, a3, b3))
     return basis_mats
 
@@ -405,9 +590,12 @@ def train_basis_lozo_llama(
     kl_weight: float = 0.15,
     include_moe_experts: bool = False,
     hot_experts: int = 8,
+    hot_expert_ids: list[int] | None = None,
     ctx: int = 512,
     seed: int = 42,
     log=print,
+    emit=None,
+    cancel=None,
 ) -> dict[str, Any]:
     """Path B: Zero-Restart Spectral HiZOO/SubZero Basis-LoZO inside ONE persistent llama-server per stage."""
     srv_bin = ic.find_llama_server()
@@ -424,10 +612,17 @@ def train_basis_lozo_llama(
         raise ValueError("No trainable 2D weight tensors discovered in GGUF.")
 
     moe_tensor = None
+    selected_hot_ids: list[int] | None = list(hot_expert_ids) if hot_expert_ids else None
     if include_moe_experts:
         cands_moe = sorted(nm for nm in ot if nm.endswith(".ffn_down_exps.weight"))
         if cands_moe:
             moe_tensor = cands_moe[-1]
+            if not selected_hot_ids:
+                try:
+                    prof = profile_esft_experts(ws, prompts_ids, [moe_tensor], top_k=hot_experts, log=log)
+                    selected_hot_ids = prof["experts_by_tensor"].get(moe_tensor) or None
+                except Exception as e:
+                    log(f"ESFT profiler fallback ({e}); using router L2-norm saliency.")
 
     rng = np.random.default_rng(int(seed))
     K = max(1, min(16, int(n_basis)))
@@ -445,7 +640,7 @@ def train_basis_lozo_llama(
             stage_rng = np.random.default_rng(int(seed) + st_i * 1009)
             basis_mats = _build_spectral_basis(
                 ot, t_names, K, stage_rng, basis_mode=basis_mode,
-                moe_tensor=moe_tensor, hot_experts=hot_experts,
+                moe_tensor=moe_tensor, hot_experts=hot_experts, hot_expert_ids=selected_hot_ids,
             )
             H = _hadamard_signs(K, stage_rng)
             b_paths: list[Path] = []
@@ -487,6 +682,8 @@ def train_basis_lozo_llama(
                 lc = 0.0
                 n_steps = max(1, int(steps))
                 for s_i in range(1, n_steps + 1):
+                    if cancel is not None and cancel.is_set():
+                        raise tc.Stopped("Stopped")
                     u = H[(s_i - 1) % H.shape[0]]
                     tok_ids, p_len = prompts_ids[(s_i - 1) % len(prompts_ids)]
                     if s_i == 1 or (s_i - 1) % 4 == 0:
@@ -500,13 +697,17 @@ def train_basis_lozo_llama(
                     if l_mid < best_loss:
                         best_loss = l_mid
                         best_c = c.copy()
-                    history.append({
+                    row = {
                         "stage": st_i + 1, "step": s_i,
                         "loss_mid": round(l_mid, 4),
+                        "train_loss": round(l_mid, 4),
                         "g_norm": round(float(np.linalg.norm(g_hat)), 4),
                         "h_mean": round(float(np.mean(h_hat)), 4),
                         "lr": round(lr_t, 5),
-                    })
+                    }
+                    history.append(row)
+                    if emit:
+                        emit({"kind": "train_step", **row})
                 final_basis = basis_mats
                 final_c = best_c
                 if st_i + 1 < n_stages:
@@ -531,6 +732,7 @@ def train_basis_lozo_llama(
         "n_tensors": len(t_names),
         "target_tensors": t_names,
         "moe_tensor": moe_tensor,
+        "hot_expert_ids": selected_hot_ids,
         "coeffs": [round(float(val), 5) for val in final_c],
         "lora_gguf": str(out_gguf),
         "history": history,

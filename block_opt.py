@@ -51,6 +51,7 @@ def train_lisa_badam(
     block_steps: int = 6,
     schedule: str = "top_down",
     log=print,
+    emit=None,
     cancel=None,
 ) -> dict[str, Any]:
     """Train a LoRA adapter using LISA / BAdam block-coordinate descent (tiny peak optimizer RAM)."""
@@ -142,12 +143,15 @@ def train_lisa_badam(
                     torch.nn.utils.clip_grad_norm_(params_a + params_b, cfg.max_grad_norm)
                     opt.step()
                     opt.zero_grad(set_to_none=True)
-                history.append({
+                row = {
                     "step": global_step,
                     "block": blk_layers,
                     "train_loss": round(lv, 4) if math.isfinite(lv) else None,
                     "active_params": active_n,
-                })
+                }
+                history.append(row)
+                if emit:
+                    emit({"kind": "train_step", **row})
 
             # Freeze block deltas into snapshot & drop AdamW states immediately!
             for gn, mod in blk_attached:

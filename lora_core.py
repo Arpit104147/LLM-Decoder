@@ -1580,6 +1580,8 @@ class LoraTrainConfig:
     use_alpha_edit_nullspace: bool = False  # project lora_a orthogonal to everyday anchor hidden subspace
     protect_normal: bool = True        # preserve normal behavior & unrelated knowledge automatically
     qat_ste_ratio: float = 0.0         # fraction of final steps with Straight-Through quant noise (e.g. 0.25)
+    use_less_coreset: bool = False     # LESS CountSketch gradient-alignment coreset filtering (ICML 2024)
+    less_keep_ratio: float = 0.5       # fraction of training examples retained when use_less_coreset=True
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "LoraTrainConfig":
@@ -1640,6 +1642,8 @@ class LoraTrainConfig:
             use_alpha_edit_nullspace=bool(d.get("use_alpha_edit_nullspace", False)),
             protect_normal=bool(d.get("protect_normal", True)),
             qat_ste_ratio=max(0.0, min(0.8, float(d.get("qat_ste_ratio", 0.0)))),
+            use_less_coreset=bool(d.get("use_less_coreset", False)),
+            less_keep_ratio=max(0.1, min(1.0, float(d.get("less_keep_ratio", 0.5)))),
         )
 
 
@@ -2111,6 +2115,43 @@ def train_lora(
         evicted = cache.evict_prefix_layers(first_trainable_layer)
         gc.collect()
         log(f"Cached frozen layers 0–{first_trainable_layer - 1} once ({est_pref_bytes / (1024 * 1024):.1f} MB fp16); evicted {evicted} prefix tensor(s) from RAM.")
+
+    # Optional LESS gradient-alignment coreset selection (Xia et al., ICML 2024)
+    if cfg.use_less_coreset and len(train_enc) >= 8 and cfg.less_keep_ratio < 0.999:
+        import select_core as _slc
+        _val_ref = val_enc[: min(8, len(val_enc))] if val_enc else train_enc[: min(4, len(train_enc))]
+        _lora_params_all = [p for _, m in attached for p in (m.lora_a, m.lora_b) if p is not None and p.requires_grad]
+        if _lora_params_all:
+            def _less_grad_fn(item_idx: int) -> torch.Tensor:
+                _cat_l, ids_l, lbls_l = train_enc[item_idx] if item_idx >= 0 else _val_ref[-item_idx - 1]
+                model.zero_grad(set_to_none=True)
+                y_l = torch.tensor([lbls_l], dtype=torch.long, device=device)
+                if use_prefix_cache and item_idx >= 0:
+                    h_l = _forward_from_prefix(model, [train_pref[item_idx]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+                elif use_prefix_cache and item_idx < 0 and val_enc:
+                    h_l = _forward_from_prefix(model, [val_pref[-item_idx - 1]], None, spec, first_trainable_layer, device, neftune_alpha=0.0)
+                else:
+                    x_l = torch.tensor([ids_l], dtype=torch.long, device=device)
+                    h_l = _forward_hidden(model, x_l, None, spec, first_trainable_layer=first_trainable_layer, neftune_alpha=0.0)
+                loss_l, _, _ = masked_lm_head_loss(model, h_l, y_l, spec)
+                if torch.isfinite(loss_l):
+                    loss_l.backward()
+                g_flat = torch.cat([
+                    (p.grad.detach().float().reshape(-1) if p.grad is not None else torch.zeros(p.numel(), device=device))
+                    for p in _lora_params_all
+                ])
+                model.zero_grad(set_to_none=True)
+                return g_flat
+
+            keep_k = max(4, int(math.ceil(len(train_enc) * float(cfg.less_keep_ratio))))
+            cand_ids = list(range(len(train_enc)))
+            ref_ids = [-(j + 1) for j in range(len(_val_ref))]
+            sel_idx, _less_scores = _slc.less_select_coreset(_less_grad_fn, cand_ids, ref_ids, top_k=keep_k, proj_dim=512, seed=cfg.seed)
+            sel_sorted = sorted(set(sel_idx))
+            train_enc = [train_enc[i] for i in sel_sorted]
+            if use_prefix_cache:
+                train_pref = [train_pref[i] for i in sel_sorted]
+            log(f"LESS coreset selected {len(train_enc)}/{len(cand_ids)} highest-influence training examples.")
 
     train_tok_weights: list[list[float]] | None = None
     if cfg.rho1_keep_ratio < 0.999 and train_enc:

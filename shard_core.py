@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import deque
 import csv
 import gzip
+import hashlib
 import heapq
 import json
 import math
@@ -138,9 +139,12 @@ def iter_raw_stream(paths: list[str | Path], fmt: str = "auto") -> Iterator[Any]
 
 # ------------------------------------------------------------------ MinHash LSH near-deduplication
 
+_QA_SCAFFOLD_RE = re.compile(r"\b(?:question|answer|user|assistant|system|instruction|output|response|input)\s*:\s*", re.IGNORECASE)
+
+
 def _shingle_hashes(text: str, word_n: int = 3, char_n: int = 5) -> np.ndarray:
-    """Fast deterministic 61-bit rolling/polynomial hashes of word n-grams (or char n-grams for short docs)."""
-    norm = _normalize_text(text)
+    """Fast deterministic 61-bit hashes (C-backed blake2b) of word n-grams (or char n-grams for short docs)."""
+    norm = _normalize_text(_QA_SCAFFOLD_RE.sub(" ", text))
     if not norm:
         return np.empty(0, dtype=np.uint64)
     words = norm.split()
@@ -153,48 +157,74 @@ def _shingle_hashes(text: str, word_n: int = 3, char_n: int = 5) -> np.ndarray:
         else:
             shingles = (s[i: i + char_n] for i in range(len(s) - char_n + 1))
     seen: set[int] = set()
+    _b2b = hashlib.blake2b
     for sh in shingles:
-        # FNV-1a 64-bit masked to 61 bits (fast, deterministic across processes)
-        h = 14695981039346656037
-        for b in sh.encode("utf-8"):
-            h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-        seen.add(h & _MERSENNE_P)
+        seen.add(int.from_bytes(_b2b(sh.encode("utf-8"), digest_size=8).digest(), "little") & _MERSENNE_P)
     return np.fromiter(seen, dtype=np.uint64, count=len(seen))
 
 
 class StreamingDedupIndex:
-    """Bounded-memory MinHash LSH near-duplicate filter (64 perms, 16 bands x 4 rows)."""
+    """Adaptive bounded-memory dedup: exact hash for short templated QA (< threshold words) + MinHash LSH for long docs."""
 
-    def __init__(self, num_perm: int = 64, bands: int = 16, max_entries: int = 1_000_000, seed: int = 42):
+    def __init__(
+        self,
+        num_perm: int = 64,
+        bands: int = 16,
+        max_entries: int = 1_000_000,
+        seed: int = 42,
+        short_doc_word_threshold: int = 24,
+    ):
         if num_perm % bands != 0:
             raise ValueError("num_perm must be divisible by bands.")
         self.num_perm = int(num_perm)
         self.bands = int(bands)
         self.rows_per_band = self.num_perm // self.bands
         self.max_entries = max(1000, int(max_entries))
+        self.short_doc_word_threshold = max(0, int(short_doc_word_threshold))
         rng = np.random.default_rng(int(seed))
-        # Universal hash params in [1, 2^31-1] so (a * u + b) fits comfortably in uint64 arithmetic
         self._a = rng.integers(1, (1 << 31) - 1, size=self.num_perm, dtype=np.uint64)
         self._b = rng.integers(0, (1 << 31) - 1, size=self.num_perm, dtype=np.uint64)
         self._seen_bands: list[set[int]] = [set() for _ in range(self.bands)]
         self._evict_queue: deque[tuple[int, ...]] = deque()
+        self._seen_exact: set[bytes] = set()
+        self._exact_queue: deque[bytes] = deque()
         self.n_seen = 0
         self.n_dup = 0
+        self.n_short_exact = 0
 
     def signature(self, text: str) -> np.ndarray | None:
         sh = _shingle_hashes(text)
         if sh.size == 0:
             return None
-        # Mask to 31 bits so a*u + b never overflows uint64
         u = (sh & np.uint64(0x7FFFFFFF))[:, None]
         vals = (u * self._a[None, :] + self._b[None, :]) & np.uint64(_MERSENNE_P)
         return vals.min(axis=0)
 
     def check_and_add(self, text: str) -> bool:
-        """Returns True if `text` is a probable duplicate (and skips adding), False if unique (and records it)."""
+        """Returns True if `text` is a duplicate (and skips adding), False if unique (and records it)."""
         self.n_seen += 1
-        sig = self.signature(text)
+        norm = _normalize_text(text)
+        if not norm:
+            self.n_dup += 1
+            return True
+        has_qa = bool(_QA_SCAFFOLD_RE.search(text))
+        content_words = _QA_SCAFFOLD_RE.sub(" ", text)
+        content_words = _normalize_text(content_words).split()
+        if has_qa and len(content_words) < self.short_doc_word_threshold:
+            digest = hashlib.blake2b(norm.encode("utf-8"), digest_size=16).digest()
+            if digest in self._seen_exact:
+                self.n_dup += 1
+                return True
+            if len(self._exact_queue) >= self.max_entries:
+                self._seen_exact.discard(self._exact_queue.popleft())
+            self._seen_exact.add(digest)
+            self._exact_queue.append(digest)
+            self.n_short_exact += 1
+            return False
+
+        sig = self.signature(norm)
         if sig is None:
+            self.n_dup += 1
             return True
         r = self.rows_per_band
         keys = tuple(hash(sig[b * r: (b + 1) * r].tobytes()) for b in range(self.bands))

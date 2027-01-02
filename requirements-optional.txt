@@ -1,0 +1,7 @@
+# Optional accelerators & ecosystem integrations
+safetensors>=0.4
+datasets>=2.18
+xxhash>=3.4
+pillow>=10.0
+mcp>=1.0
+triton>=3.0; sys_platform == "linux"

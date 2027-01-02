@@ -1233,7 +1233,9 @@ def _editable_type(type_name, ndim):
     """Output type for a re-encoded tensor: keep it if we can write it, else F16 (2D+) / F32 (1D)."""
     import kquants
     qt = quant_type(type_name)
-    if qt in PLAIN_TYPES or qt in REQUANTIZABLE or qt in EXTRA_ENCODERS or qt.name in kquants.ENCODERS:
+    import kquants
+    import iquants
+    if qt in PLAIN_TYPES or qt in REQUANTIZABLE or qt in EXTRA_ENCODERS or qt.name in kquants.ENCODERS or qt.name in iquants.ENCODERS:
         return type_name
     return "F16" if ndim >= 2 else "F32"
 
@@ -1926,14 +1928,17 @@ def _encode(arr, numpy_shape, type_name, orig_type=None, orig_tensor=None):
             f"{orig_type or type_name} has no encoder in Python; stored as {fb}")
 
 
-def _quantize_blocks(vals, qt):
+def _quantize_blocks(vals, qt, col_weights=None):
     """vals: (k, block_size) floats -> (k, block_bytes) uint8, or None if no encoder exists for qt."""
+    import iquants
     import kquants
     vals = np.ascontiguousarray(vals, dtype=np.float32).reshape(len(vals), -1)
     if qt in EXTRA_ENCODERS:
         return encode_blocks(vals, qt)
     if qt.name in kquants.ENCODERS:
         return kquants.quantize_blocks(vals, qt.name)
+    if qt.name in iquants.ENCODERS:
+        return iquants.quantize_blocks(vals, qt.name, importance=col_weights)
     if qt in REQUANTIZABLE:
         try:
             return quantize(vals, qt).reshape(len(vals), -1)
@@ -1949,7 +1954,7 @@ def _quantize_blocks_optimal(vals, qt, col_weights=None):
     - K-quants & offset formats (Q4_K, Q5_K, Q6_K, Q4_1, Q5_1, Q5_0, Q8_0): weighted adaptive clipping search.
     When col_weights is None, reduces to unweighted L2-optimal block search (zero overhead fallback).
     """
-    base_enc = _quantize_blocks(vals, qt)
+    base_enc = _quantize_blocks(vals, qt, col_weights=col_weights)
     if base_enc is None or len(vals) == 0:
         return base_enc
     bs = GGML_QUANT_SIZES[qt][0]

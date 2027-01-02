@@ -11,8 +11,10 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 import numpy as np
@@ -24,10 +26,39 @@ except ImportError:  # pragma: no cover
     torch = None
     TORCH_OK = False
 
-_KERNEL_SRC = Path(__file__).resolve().parent / "kernels" / "cpu_kernels.c"
-_CACHE_DIR = Path.home() / ".cache" / "llm-decoder"
-SUPPORTED_NATIVE_QUANTS = frozenset(("Q4_0", "Q8_0", "Q4_K", "Q6_K"))
-_ALIGN_REQ = {"Q4_0": 32, "Q8_0": 32, "Q4_K": 256, "Q6_K": 256}
+_KERNEL_DIR = Path(__file__).resolve().parent / "kernels"
+_KERNEL_SRC = _KERNEL_DIR / "cpu_kernels.c"
+
+
+def _shared_lib_ext(plat: str | None = None) -> str:
+    p = str(plat or sys.platform).lower()
+    if p.startswith("win"):
+        return ".dll"
+    if p == "darwin":
+        return ".dylib"
+    return ".so"
+
+
+def _kernel_cache_dir(plat: str | None = None) -> Path:
+    p = str(plat or sys.platform).lower()
+    if p.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "LLM-Decoder" / "kernels"
+    if p == "darwin":
+        return Path.home() / "Library" / "Caches" / "LLM-Decoder" / "kernels"
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "llm-decoder" / "kernels"
+
+
+_CACHE_DIR = _kernel_cache_dir()
+SUPPORTED_NATIVE_QUANTS = frozenset((
+    "Q4_0", "Q8_0", "Q4_K", "Q6_K",
+    "Q4_1", "Q5_0", "Q5_1", "Q5_K", "Q2_K", "Q3_K", "F16", "BF16",
+))
+_ALIGN_REQ = {
+    "Q4_0": 32, "Q8_0": 32, "Q4_K": 256, "Q6_K": 256,
+    "Q4_1": 32, "Q5_0": 32, "Q5_1": 32, "Q5_K": 256, "Q2_K": 256, "Q3_K": 256, "F16": 32, "BF16": 32,
+}
 
 _LIB: ctypes.CDLL | None = None
 _HAS_AVXVNNI = False
@@ -49,58 +80,77 @@ def _default_threads(M: int = 1, N: int = 1, K: int = 1) -> int:
     return hw_cap
 
 
+def _register_lib(lib: ctypes.CDLL) -> bool:
+    gemm_args = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    for qn in SUPPORTED_NATIVE_QUANTS:
+        for d in ("fwd", "bwd_x"):
+            fobj = getattr(lib, f"{qn.lower()}_gemm_{d}")
+            fobj.argtypes = gemm_args
+            fobj.restype = None
+    lib.llmd_has_avx_vnni.argtypes = []
+    lib.llmd_has_avx_vnni.restype = ctypes.c_int
+    return bool(lib.llmd_has_avx_vnni())
+
+
 def _build_or_load() -> ctypes.CDLL | None:
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     global _LIB, _HAS_AVXVNNI, _INIT_DONE, _INIT_ERROR
     if _INIT_DONE:
         return _LIB
     _INIT_DONE = True
-    if not _KERNEL_SRC.is_file():
-        _INIT_ERROR = "cpu_kernels.c not found"
-        return None
+    ext = _shared_lib_ext()
+    bundled = _KERNEL_DIR / f"libllmd_cpu_portable{ext}"
     cc = shutil.which("gcc") or shutil.which("clang")
-    if not cc:
-        _INIT_ERROR = "no C compiler (gcc/clang) found"
-        return None
-    try:
-        src_bytes = _KERNEL_SRC.read_bytes()
-        tag = hashlib.sha256(src_bytes + cc.encode("utf-8")).hexdigest()[:16]
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        so_path = _CACHE_DIR / f"libllmd_cpu_{tag}.so"
-        if not so_path.is_file():
-            tmp_so = _CACHE_DIR / f".libllmd_cpu_{tag}_{os.getpid()}.tmp.so"
-            cmd = [
-                cc, "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC",
-                str(_KERNEL_SRC), "-o", str(tmp_so), "-lm",
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            if proc.returncode != 0:
-                tmp_so.unlink(missing_ok=True)
-                _INIT_ERROR = proc.stderr.strip()[-400:]
-                return None
-            os.replace(tmp_so, so_path)
-        lib = ctypes.CDLL(str(so_path))
-        gemm_args = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ]
-        for fn in (
-            "q4_0_gemm_fwd", "q4_0_gemm_bwd_x",
-            "q8_0_gemm_fwd", "q8_0_gemm_bwd_x",
-            "q4_k_gemm_fwd", "q4_k_gemm_bwd_x",
-            "q6_k_gemm_fwd", "q6_k_gemm_bwd_x",
-        ):
-            fobj = getattr(lib, fn)
-            fobj.argtypes = gemm_args
-            fobj.restype = None
-        lib.llmd_has_avx_vnni.argtypes = []
-        lib.llmd_has_avx_vnni.restype = ctypes.c_int
-        _HAS_AVXVNNI = bool(lib.llmd_has_avx_vnni())
-        _LIB = lib
-        return lib
-    except Exception as ex:
-        _INIT_ERROR = str(ex)
-        return None
+    # 1. Try JIT -march=native into user-writable cache dir when compiler & source exist (safe inside read-only AppImage!)
+    if _KERNEL_SRC.is_file() and cc:
+        try:
+            src_bytes = _KERNEL_SRC.read_bytes()
+            tag = hashlib.sha256(src_bytes + cc.encode("utf-8")).hexdigest()[:16]
+            _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            so_path = _CACHE_DIR / f"libllmd_cpu_{tag}{ext}"
+            if not so_path.is_file():
+                tmp_so = _CACHE_DIR / f".libllmd_cpu_{tag}_{os.getpid()}.tmp{ext}"
+                is_mac = sys.platform == "darwin"
+                flags = ["-O3", "-shared", "-fPIC"]
+                if not is_mac:
+                    flags.extend(["-march=native", "-fopenmp"])
+                elif platform.machine().lower() in ("arm64", "aarch64"):
+                    flags.append("-mcpu=apple-m1")
+                cmd = [cc, *flags, str(_KERNEL_SRC), "-o", str(tmp_so), "-lm"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if proc.returncode != 0 and "-fopenmp" in flags:
+                    # Retry cleanly without OpenMP (e.g. minimal clang/mingw installs)
+                    flags = [f for f in flags if f != "-fopenmp"]
+                    cmd = [cc, *flags, str(_KERNEL_SRC), "-o", str(tmp_so), "-lm"]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if proc.returncode == 0:
+                    os.replace(tmp_so, so_path)
+                else:
+                    tmp_so.unlink(missing_ok=True)
+                    _INIT_ERROR = proc.stderr.strip()[-400:]
+            if so_path.is_file():
+                lib = ctypes.CDLL(str(so_path))
+                _HAS_AVXVNNI = _register_lib(lib)
+                _LIB = lib
+                return lib
+        except Exception as ex:
+            _INIT_ERROR = str(ex)
+    # 2. Fallback to prebuilt portable bundled library (AppImage / Windows / macOS installers)
+    if bundled.is_file():
+        try:
+            lib = ctypes.CDLL(str(bundled))
+            _HAS_AVXVNNI = _register_lib(lib)
+            _LIB = lib
+            _INIT_ERROR = None
+            return lib
+        except Exception as ex:
+            _INIT_ERROR = str(ex)
+    if not _INIT_ERROR:
+        _INIT_ERROR = "no C compiler (gcc/clang) or bundled kernel library found"
+    return None
 
 
 _build_or_load()

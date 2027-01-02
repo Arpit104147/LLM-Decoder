@@ -119,6 +119,8 @@ def train_moe_lora(
     *,
     top_experts_per_layer: int = 2,
     log=print,
+    emit=None,
+    cancel=None,
 ) -> dict[str, Any]:
     """Train shared projections + top-k hot MoE experts on a Tier-2 MoE / DeepSeek MLA model."""
     cfg = config if isinstance(config, lrc.LoraTrainConfig) else lrc.LoraTrainConfig.from_dict(config)
@@ -188,6 +190,8 @@ def train_moe_lora(
 
     for ep in range(cfg.epochs):
         for i, (ids, lbls) in enumerate(train_enc):
+            if cancel is not None and cancel.is_set():
+                raise tc.Stopped("Stopped")
             x = torch.tensor([ids], dtype=torch.long, device=device)
             y = torch.tensor([lbls], dtype=torch.long, device=device)
             tw = torch.tensor([moe_tok_w[i]], dtype=torch.float32, device=device) if moe_tok_w is not None else None
@@ -201,7 +205,10 @@ def train_moe_lora(
                 torch.nn.utils.clip_grad_norm_(params_a + params_b, cfg.max_grad_norm)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
-            history.append({"epoch": ep + 1, "step": len(history) + 1, "train_loss": round(lv, 4)})
+            row = {"epoch": ep + 1, "step": len(history) + 1, "train_loss": round(lv, 4)}
+            history.append(row)
+            if emit:
+                emit({"kind": "train_step", **row})
 
     # Save unified adapter + factored 3D expert computed patch + AWQ calibration RMS
     adir = lrc.adapters_dir(ws) / cfg.name
@@ -236,6 +243,10 @@ def train_moe_lora(
     cdir.mkdir(parents=True, exist_ok=True)
     patch_path = cdir / f"moe_{cfg.name}.npz"
     np.savez(patch_path, **arrs)
+    # Save unified adapter_weights.npz so list_adapters / compose / diagnostics work directly
+    wp_arrs = dict(arrs)
+    wp_arrs["scale"] = np.array(1.0, dtype=np.float32)
+    np.savez(adir / "adapter_weights.npz", **wp_arrs)
     meta_out = {
         "name": cfg.name,
         "arch": spec.arch,

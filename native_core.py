@@ -67,14 +67,37 @@ def _ready(port):
         conn.close()
 
 
+def build_server_args(
+    exe,
+    model,
+    port: int,
+    ctx: int,
+    *,
+    no_repack: bool | str = "auto",
+    gpu_layers: int = 0,
+    mmproj=None,
+) -> list[str]:
+    """Build llama-server CLI flags respecting app RAM budget (--no-repack), GPU offload & mmproj."""
+    args = [str(exe), "-m", str(model), "--host", HOST, "--port", str(int(port)),
+            "-np", "1", "-c", str(int(ctx)), "-ngl", str(max(0, int(gpu_layers)))]
+    if int(gpu_layers) <= 0:
+        args.extend(["--device", "none"])
+    args.extend(["--no-warmup", "--jinja"])
+    use_nr = bool(core.should_no_repack(Path(model))) if no_repack == "auto" else bool(no_repack)
+    if use_nr:
+        args.append("--no-repack")
+    if mmproj is not None:
+        args.extend(["--mmproj", str(mmproj)])
+    return args
+
+
 @contextlib.contextmanager
-def _server(exe, model, ctx, cancel, log):
+def _server(exe, model, ctx, cancel, log, *, no_repack="auto", gpu_layers=0, mmproj=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
-    args = [str(exe), "-m", str(model), "--host", HOST, "--port", str(port),
-            "-np", "1", "-c", str(ctx), "-ngl", "0", "--device", "none", "--no-warmup", "--jinja"]
-    log(f"Loading {model.name} in llama.cpp on CPU with a {ctx:,}-token context…")
+    args = build_server_args(exe, model, port, ctx, no_repack=no_repack, gpu_layers=gpu_layers, mmproj=mmproj)
+    log(f"Loading {model.name} in llama.cpp ({'GPU' if gpu_layers > 0 else 'CPU'}{', --no-repack' if '--no-repack' in args else ''}) with a {ctx:,}-token context…")
     with tempfile.TemporaryFile() as stderr:
         p = subprocess.Popen(args, stdout=stderr, stderr=stderr, stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

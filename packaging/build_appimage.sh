@@ -32,6 +32,15 @@ find "$AD/usr" -type f \( -name '*.so' -o -name '*.so.*' -o -name "python$VER" \
 echo "The app…"
 cp "$ROOT"/*.py "$ROOT/README.md" "$ROOT/GUIDE.md" "$ROOT/LICENSE" "$ROOT/requirements.txt" "$AD/usr/app/"
 cp -r "$ROOT/static" "$AD/usr/app/static"
+if [ -d "$ROOT/kernels" ]; then
+    cp -r "$ROOT/kernels" "$AD/usr/app/kernels"
+    if command -v gcc >/dev/null 2>&1 && [ -f "$AD/usr/app/kernels/cpu_kernels.c" ]; then
+        echo "Prebuilding portable AVX2 kernel library…"
+        gcc -O3 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC \
+            "$AD/usr/app/kernels/cpu_kernels.c" \
+            -o "$AD/usr/app/kernels/libllmd_cpu_portable.so" -lm || true
+    fi
+fi
 cp "$ROOT/packaging/launcher.py" "$AD/usr/app/"
 install -m 755 "$ROOT/packaging/AppRun" "$AD/AppRun"
 cp "$ROOT/packaging/llm-decoder.desktop" "$AD/"

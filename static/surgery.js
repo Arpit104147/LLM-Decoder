@@ -19,6 +19,7 @@
     mode: "lora",          // "lora" | "surgical"
     lora: {
       name: "my_adapter",
+      engine: "auto",
       rank: 8,
       lora_alpha: 16,
       learning_rate: 1.5e-4,
@@ -48,6 +49,8 @@
       rho1_keep_ratio: 0.55,
       rho1_floor: 0.25,
       use_alpha_edit_nullspace: false,
+      use_less_coreset: false,
+      less_keep_ratio: 0.5,
       qat_ste_ratio: 0.0,
     },
     mem: { mode: "auto", limit_gb: null, no_repack: "auto", total_gb: 0, avail_gb: 0, effective_budget_gb: 0 },
@@ -70,6 +73,20 @@
     lastSurgical: null,
     adapters: [],
     edits: [],
+    enginePlan: null,
+    esftProfile: null,
+    hwPlan: null,
+    shards: [],
+    diagReport: null,
+    composeSelected: [],
+    composeMethod: "dare_ties",
+    composeDensity: 0.5,
+    composeDrop: 0.0,
+    composeOut: "composed_adapter",
+    shardName: "corpus_shard",
+    shardPaths: "",
+    shardKeep: 5000,
+    shardSeqLen: 512,
   };
 
   function el(id) { return document.getElementById(id); }
@@ -123,6 +140,9 @@
     if (!S.ws) return;
     try { SG.adapters = await api("GET", wsUrl("/surgery/lora")); } catch { SG.adapters = []; }
     try { SG.edits = await api("GET", wsUrl("/fix")); } catch { SG.edits = []; }
+    try { SG.enginePlan = await api("GET", wsUrl(`/surgery/engine-plan?engine=${encodeURIComponent(SG.lora.engine || "auto")}`)); } catch { SG.enginePlan = null; }
+    try { SG.hwPlan = await api("GET", wsUrl(`/surgery/hardware-plan?dataset_rows=${encodeURIComponent(SG.totalSamples || 0)}`)); } catch { SG.hwPlan = null; }
+    try { SG.shards = await api("GET", wsUrl("/surgery/shards")); } catch { SG.shards = []; }
   }
 
   async function streamJob(url, payload, onEvent) {
@@ -431,7 +451,17 @@
 
         ${SG.mode === "lora" ? `
           <div class="sg-row">
-            <label class="small">Adapter name <input id="sgLoraName" value="${esc(SG.lora.name)}" style="width:160px"></label>
+            <label class="small">Adapter name <input id="sgLoraName" value="${esc(SG.lora.name)}" style="width:150px"></label>
+            <label class="small">Engine
+              <select id="sgLoraEngine">
+                <option value="auto" ${SG.lora.engine === "auto" ? "selected" : ""}>Auto (${SG.enginePlan ? esc(SG.enginePlan.engine) : "recommended"})</option>
+                <option value="lora" ${SG.lora.engine === "lora" ? "selected" : ""}>Tier-1 Dense LoRA</option>
+                <option value="lisa" ${SG.lora.engine === "lisa" ? "selected" : ""}>LISA Block-Coordinate</option>
+                <option value="moe_lora" ${SG.lora.engine === "moe_lora" ? "selected" : ""}>Tier-2 MoE Sparse LoRA</option>
+                <option value="basis_lozo" ${SG.lora.engine === "basis_lozo" ? "selected" : ""}>Tier-3 Basis-LoZO (llama-server)</option>
+                <option value="mezo" ${SG.lora.engine === "mezo" ? "selected" : ""}>MeZO Forward-Only</option>
+              </select>
+            </label>
             <label class="small">Strength / capacity (rank)
               <select id="sgLoraRank">
                 ${[4, 8, 16, 32].map(r => `<option value="${r}" ${SG.lora.rank == r ? "selected" : ""}>${r}${r === 8 ? " (recommended)" : ""}</option>`).join("")}
@@ -439,13 +469,17 @@
             </label>
             <label class="small">Passes (epochs) <input id="sgLoraEp" type="number" min="1" max="10" value="${SG.lora.epochs}" style="width:55px"></label>
             <span class="grow"></span>
+            ${SG.enginePlan && SG.enginePlan.is_moe ? `<button class="sm" id="sgEsftBtn" ${!SG.sources.length || SG.runningJid ? "disabled" : ""}>Profile ESFT Experts</button>` : ""}
             <button id="sgStopBtn" class="${SG.runningJid ? "" : "hidden"}">Stop</button>
             <button class="primary" id="sgRunBtn" ${!SG.sources.length || SG.runningJid ? "disabled" : ""}>Start training</button>
           </div>
+          ${SG.enginePlan ? `<div class="sg-pills" style="margin-top:6px"><span class="sg-pill ok">${esc(SG.enginePlan.tier.toUpperCase())} · ${esc(SG.enginePlan.arch)}</span><span class="sg-pill">Est. ${SG.enginePlan.est_ram_gb} / ${SG.enginePlan.budget_gb} GB RAM</span><span class="small muted">${esc(SG.enginePlan.reason)}</span></div>` : ""}
+          ${SG.esftProfile && SG.esftProfile.experts_by_layer ? `<div class="sg-preview" style="margin-top:6px"><b>ESFT Hot Experts (${esc(SG.esftProfile.gating)} · ${SG.esftProfile.tokens_probed} tok):</b> ${Object.entries(SG.esftProfile.experts_by_layer).slice(0, 6).map(([L, exps]) => `<span class="sg-pill">L${L}: [${exps.join(", ")}]</span>`).join(" ")}</div>` : ""}
           <div class="sg-row" style="margin-top:8px">
             <label class="small" title="Automatically preserves general language fluency & unrelated knowledge using self-distilled top-32 KL anchoring"><input type="checkbox" id="sgProtectNorm" ${SG.lora.protect_normal ? "checked" : ""}> Protect normal behavior (anti-forgetting)</label>
             <label class="small" title="Adds conversational paraphrases & mid-chat recall variants on training items only"><input type="checkbox" id="sgNatKnow" ${SG.lora.natural_knowledge ? "checked" : ""}> Natural knowledge expansion (Q&amp;A)</label>
             <label class="small" title="Rho-1 soft token weighting: focuses gradient capacity on surprising facts/digits while preserving natural syntax"><input type="checkbox" id="sgRho1" ${SG.lora.rho1_keep_ratio < 0.99 ? "checked" : ""}> Focus on key facts (Rho-1)</label>
+            <label class="small" title="LESS gradient-alignment coreset selection (ICML 2024): keeps the most influential training rows"><input type="checkbox" id="sgLess" ${SG.lora.use_less_coreset ? "checked" : ""}> LESS coreset</label>
           </div>
           <p class="sg-help">Uses <b>LoRA+</b>, <b>rsLoRA</b>, <b>NEFTune</b>, frozen-prefix acceleration &amp; anti-forgetting KL anchoring automatically so the model learns naturally and behaves like a native checkpoint.</p>
           <details class="sg-adv">
@@ -541,19 +575,41 @@
         <p class="desc" style="margin-top:0">
           <b>Smart-Bit Merge</b> keeps ~98% of the model untouched in its original 4-bit format and upgrades only edited matrices to 8-bit (~99.8% recall fidelity, ~1–3% size increase).
         </p>
+        ${SG.hwPlan ? `<div class="sg-pills" style="margin-bottom:8px">
+          <span class="sg-pill ok">Hardware Advisor: <b>${esc(SG.hwPlan.mode || SG.hwPlan.recommended || "local")}</b></span>
+          ${SG.hwPlan.ram_avail_gb != null ? `<span class="sg-pill">RAM Free: ${SG.hwPlan.ram_avail_gb} / Budget ${SG.hwPlan.ram_budget_gb} GB</span>` : ""}
+          ${SG.hwPlan.recommend_no_repack ? `<span class="sg-pill warn">Auto --no-repack ON</span>` : ""}
+          ${SG.hwPlan.ram_warning ? `<span class="sg-pill warn">${esc(SG.hwPlan.ram_warning)}</span>` : ""}
+        </div>` : ""}
+
+        <details class="sg-adv" style="margin-bottom:10px">
+          <summary>Large Corpus Shards (DSIR + Adaptive Dedup)</summary>
+          <div class="sg-row" style="margin-top:6px">
+            <label class="small">Shard name <input id="sgShardName" value="${esc(SG.shardName)}" style="width:140px"></label>
+            <label class="small">Keep docs <input id="sgShardKeep" type="number" min="1" value="${SG.shardKeep}" style="width:80px"></label>
+            <label class="small">Seq len <input id="sgShardSeq" type="number" min="16" max="4096" value="${SG.shardSeqLen}" style="width:70px"></label>
+          </div>
+          <div class="sg-row" style="margin-top:6px">
+            <input id="sgShardPaths" placeholder="/path/to/corpus1.jsonl, /path/to/corpus2.txt" value="${esc(SG.shardPaths)}" style="flex:1">
+            <button class="sm" id="sgShardBuildBtn">Build Packed Shard</button>
+          </div>
+          ${SG.shards.length ? `<div class="sg-pills" style="margin-top:6px">${SG.shards.map(sh => `<span class="sg-pill ok">${esc(sh.name)}: ${sh.n_rows || 0} rows (${sh.n_docs || 0} docs)</span>`).join("")}</div>` : ""}
+        </details>
 
         ${SG.adapters.length ? `
           <h3 style="margin:10px 0 6px;font-size:12.5px">Trained LoRA / DoRA Adapters</h3>
           <table class="t">
-            <thead><tr><th>Name</th><th>Rank</th><th>Val Loss</th><th>Size</th><th>Created</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Pick</th><th>Name</th><th>Rank</th><th>Val Loss</th><th>Size</th><th>Created</th><th>Actions</th></tr></thead>
             <tbody>
               ${SG.adapters.map(a => `<tr>
-                <td class="k">${esc(a.name)}${a.use_dora ? ` <span class="sg-pill">DoRA</span>` : ""}</td>
-                <td class="mono">${a.rank}</td>
+                <td><input type="checkbox" data-compose-pick="${esc(a.name)}" ${SG.composeSelected.includes(a.name) ? "checked" : ""}></td>
+                <td class="k">${esc(a.name)}${a.use_dora ? ` <span class="sg-pill">DoRA</span>` : ""}${a.method ? ` <span class="sg-pill">${esc(a.method)}</span>` : ""}</td>
+                <td class="mono">${a.rank ?? "—"}</td>
                 <td class="mono">${a.init_val_loss != null && a.best_val_loss != null ? `${a.init_val_loss.toFixed(2)} → ${a.best_val_loss.toFixed(2)}` : (a.best_val_loss != null ? a.best_val_loss.toFixed(2) : "—")}</td>
                 <td class="mono small">${fmtBytes(a.disk_bytes || 0)}</td>
                 <td class="small muted">${esc(a.created || "")}</td>
                 <td><div class="sg-row" style="gap:4px">
+                  <button class="sm" data-diag-lora="${esc(a.name)}">Diagnostics</button>
                   <button class="sm" data-verify-lora="${esc(a.name)}">Verify</button>
                   <button class="sm primary" data-exp-lora="${esc(a.name)}">Save Small Adapter</button>
                   <button class="sm" data-merge-lora="${esc(a.name)}">Export Full Model</button>
@@ -561,7 +617,29 @@
                 </div></td>
               </tr>`).join("")}
             </tbody>
-          </table>` : `<p class="sg-help">No LoRA adapters saved yet.</p>`}
+          </table>
+          ${SG.adapters.length >= 2 ? `<div class="sg-row" style="margin-top:8px">
+            <label class="small">Compose output <input id="sgComposeOut" value="${esc(SG.composeOut)}" style="width:140px"></label>
+            <label class="small">Method <select id="sgComposeMethod">
+              <option value="dare_ties" ${SG.composeMethod === "dare_ties" ? "selected" : ""}>DARE-TIES</option>
+              <option value="ties" ${SG.composeMethod === "ties" ? "selected" : ""}>TIES</option>
+              <option value="linear" ${SG.composeMethod === "linear" ? "selected" : ""}>Linear</option>
+            </select></label>
+            <label class="small">Density <input id="sgComposeDens" type="number" step="0.1" min="0.1" max="1" value="${SG.composeDensity}" style="width:55px"></label>
+            <label class="small">Drop <input id="sgComposeDrop" type="number" step="0.05" min="0" max="0.9" value="${SG.composeDrop}" style="width:55px"></label>
+            <button class="sm" id="sgComposeBtn" ${SG.composeSelected.length < 2 ? "disabled" : ""}>Compose Selected (${SG.composeSelected.length})</button>
+          </div>` : ""}` : `<p class="sg-help">No LoRA adapters saved yet.</p>`}
+
+        ${SG.diagReport ? `
+          <div class="sg-preview" style="margin-top:8px">
+            <div class="sg-head"><b style="font-size:12.5px">Research Diagnostics — ${esc(SG.diagReport.name || "")}</b><button class="sm" id="sgDiagClose">Close</button></div>
+            <div class="sg-pills">
+              ${SG.diagReport.diagnostics.mean_effective_rank != null ? `<span class="sg-pill ok">Mean Eff. Rank: <b>${SG.diagReport.diagnostics.mean_effective_rank}</b></span>` : ""}
+              ${SG.diagReport.diagnostics.n_layers != null ? `<span class="sg-pill">Layers: ${SG.diagReport.diagnostics.n_layers}</span>` : ""}
+              ${SG.diagReport.diagnostics.frobenius_norm_total != null ? `<span class="sg-pill">Total ‖ΔW‖F: ${SG.diagReport.diagnostics.frobenius_norm_total}</span>` : ""}
+            </div>
+            <pre class="small mono" style="max-height:180px;overflow:auto;margin-top:6px;white-space:pre-wrap">${esc(typeof SG.diagReport.experiment_card === "string" ? SG.diagReport.experiment_card : JSON.stringify(SG.diagReport.experiment_card, null, 2))}</pre>
+          </div>` : ""}
 
         ${SG.verifyReport ? `
           <div class="sg-preview">
@@ -777,6 +855,20 @@
       if (node) node.onchange = () => obj[key] = num ? Number(node.value) : node.value;
     };
     syncField("sgLoraName", SG.lora, "name");
+    if (el("sgLoraEngine")) el("sgLoraEngine").onchange = async e => {
+      SG.lora.engine = e.target.value;
+      try { SG.enginePlan = await api("GET", wsUrl(`/surgery/engine-plan?engine=${encodeURIComponent(SG.lora.engine)}`)); } catch { }
+      render();
+    };
+    if (el("sgEsftBtn")) el("sgEsftBtn").onclick = async () => {
+      if (!SG.sources.length) return toast("Add at least one dataset first.", true);
+      const mixture = { sources: SG.sources, total_samples: Math.min(32, SG.totalSamples), val_ratio: 0.0, normalize_pct: true };
+      try {
+        SG.esftProfile = await streamJob(wsUrl("/surgery/esft/profile"), { mixture, top_k: 4, p_thresh: 0.25, max_probe: 8, hf_token: SG.hfToken || null });
+        toast("ESFT hot experts profiled!");
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
     syncField("sgLoraRank", SG.lora, "rank", true);
     syncField("sgLoraEp", SG.lora, "epochs", true);
     syncField("sgLoraLr", SG.lora, "learning_rate", true);
@@ -816,6 +908,52 @@
     if (el("sgAdaptKl")) el("sgAdaptKl").onchange = e => SG.lora.adaptive_kl = e.target.checked;
     if (el("sgProtectNorm")) el("sgProtectNorm").onchange = e => SG.lora.protect_normal = e.target.checked;
     if (el("sgNatKnow")) el("sgNatKnow").onchange = e => SG.lora.natural_knowledge = e.target.checked;
+    if (el("sgLess")) el("sgLess").onchange = e => SG.lora.use_less_coreset = e.target.checked;
+    syncField("sgShardName", SG, "shardName");
+    syncField("sgShardPaths", SG, "shardPaths");
+    syncField("sgShardKeep", SG, "shardKeep", true);
+    syncField("sgShardSeq", SG, "shardSeqLen", true);
+    syncField("sgComposeOut", SG, "composeOut");
+    syncField("sgComposeMethod", SG, "composeMethod");
+    syncField("sgComposeDens", SG, "composeDensity", true);
+    syncField("sgComposeDrop", SG, "composeDrop", true);
+    if (el("sgDiagClose")) el("sgDiagClose").onclick = () => { SG.diagReport = null; render(); };
+    if (el("sgShardBuildBtn")) el("sgShardBuildBtn").onclick = async () => {
+      const paths = String(SG.shardPaths || "").split(",").map(s => s.trim()).filter(Boolean);
+      if (!paths.length) return toast("Enter at least one local file path.", true);
+      try {
+        const res = await streamJob(wsUrl("/surgery/shards/build"), { name: SG.shardName, paths, keep_docs: SG.shardKeep, seq_len: SG.shardSeqLen, dedup: true });
+        toast(`Built shard ${res.name}: ${res.n_rows} rows`);
+        await refreshSaved();
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+    document.querySelectorAll("[data-compose-pick]").forEach(cb => cb.onchange = () => {
+      const nm = cb.dataset.composePick;
+      if (cb.checked && !SG.composeSelected.includes(nm)) SG.composeSelected.push(nm);
+      if (!cb.checked) SG.composeSelected = SG.composeSelected.filter(x => x !== nm);
+      render();
+    });
+    if (el("sgComposeBtn")) el("sgComposeBtn").onclick = async () => {
+      if (SG.composeSelected.length < 2) return toast("Select at least 2 adapters to compose.", true);
+      try {
+        const res = await api("POST", wsUrl("/surgery/lora/compose"), {
+          adapters: SG.composeSelected, method: SG.composeMethod, density: SG.composeDensity,
+          dare_drop: SG.composeDrop, out_name: SG.composeOut || "composed_adapter",
+        });
+        toast(`Composed adapter '${res.name}'!`);
+        SG.composeSelected = [];
+        await refreshSaved();
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+    document.querySelectorAll("[data-diag-lora]").forEach(b => b.onclick = async () => {
+      try {
+        const res = await api("GET", wsUrl(`/surgery/lora/${encodeURIComponent(b.dataset.diagLora)}/diagnostics`));
+        SG.diagReport = { name: b.dataset.diagLora, ...res };
+        render();
+      } catch (e) { toast(e.message, true); }
+    });
     if (el("sgRslora")) el("sgRslora").onchange = e => SG.lora.use_rslora = e.target.checked;
     if (el("sgDora")) el("sgDora").onchange = e => SG.lora.use_dora = e.target.checked;
     if (el("sgMergePrec")) el("sgMergePrec").onchange = e => SG.mergePrecision = e.target.value;

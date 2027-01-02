@@ -37,7 +37,9 @@ import study_core as sc
 import dataset_core as dsc
 import recommend_core as rcc
 import lora_core as lrc
+import train_dispatch as tdp
 import verify_core as vfc
+import zo_core as zoc
 
 PORT = 8765
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -1355,16 +1357,55 @@ def surgery_lora_train(ws):
     b = body()
     try:
         mix_spec = dsc.DatasetMixtureSpec.from_dict(b.get("mixture") or {})
-        cfg = lrc.LoraTrainConfig.from_dict(b.get("config") or {})
+        raw_cfg = dict(b.get("config") or {})
+        # Validate base LoraTrainConfig fields up front while keeping dispatch keys (engine, zo_steps, etc.)
+        _ = lrc.LoraTrainConfig.from_dict(raw_cfg)
+        _ = tdp.resolve_training_engine(ws, raw_cfg)
     except (ValueError, TypeError) as e:
         return err(str(e), 400)
     hf_token = b.get("hf_token") or None
 
     def train_lora(log, emit, cancel):
         mix = dsc.build_mixture(mix_spec, hf_token=hf_token, log=log, cancel=cancel)
-        return lrc.train_lora(ws, mix, cfg, log=log, emit=emit, cancel=cancel)
+        return tdp.run_universal_training(ws, mix, raw_cfg, log=log, emit=emit, cancel=cancel)
 
-    return job_response(start_job(train_lora, stream=True, title=f"training adapter '{cfg.name}'", stoppable=True))
+    t_name = str(raw_cfg.get("name") or "my_adapter")
+    return job_response(start_job(train_lora, stream=True, title=f"training adapter '{t_name}'", stoppable=True))
+
+
+@app.get("/api/ws/<ws>/surgery/engine-plan")
+def surgery_engine_plan(ws):
+    ws_dir(ws)
+    eng = str(request.args.get("engine") or "auto")
+    try:
+        return jsonify(tdp.resolve_training_engine(ws, {"engine": eng}))
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+
+
+@app.post("/api/ws/<ws>/surgery/esft/profile")
+def surgery_esft_profile(ws):
+    ws_dir(ws)
+    b = body()
+    try:
+        mix_spec = dsc.DatasetMixtureSpec.from_dict(b.get("mixture") or {})
+    except (ValueError, TypeError) as e:
+        return err(str(e), 400)
+    top_k = max(1, min(32, _num_arg(b, "top_k", 4, int)))
+    p_thresh = max(0.05, min(1.0, _num_arg(b, "p_thresh", 0.25, float)))
+    max_probe = max(1, min(32, _num_arg(b, "max_probe", 8, int)))
+    hf_token = b.get("hf_token") or None
+
+    def _run_esft(log, emit, cancel):
+        mix = dsc.build_mixture(mix_spec, hf_token=hf_token, log=log, cancel=cancel)
+        prompts_ids, _ = tdp._encode_prompts_for_zo(ws, mix, max_seq_len=128)
+        if not prompts_ids:
+            raise ValueError("No valid tokenized prompts available for ESFT profiling.")
+        return zoc.profile_esft_experts(
+            ws, prompts_ids, top_k=top_k, p_thresh=p_thresh, max_probe=max_probe, log=log,
+        )
+
+    return job_response(start_job(_run_esft, stream=True, title="profiling ESFT MoE experts", stoppable=True))
 
 
 @app.get("/api/ws/<ws>/surgery/lora")
@@ -1501,6 +1542,57 @@ def surgery_hardware_plan(ws):
     rows = _num_arg(request.args, "dataset_rows", 0, int)
     mb = _num_arg(request.args, "dataset_mb", 0.0, float)
     return jsonify(scc.auto_plan_hardware(ws, dataset_rows=rows, dataset_mb=mb))
+
+
+@app.get("/api/ws/<ws>/surgery/shards")
+def surgery_shards_list(ws):
+    d = ws_dir(ws)
+    sdir = d / "shards"
+    out = []
+    if sdir.is_dir():
+        for sub in sorted(sdir.iterdir()):
+            mp = sub / "shard_meta.json"
+            if mp.is_file():
+                try:
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                    m["name"] = sub.name
+                    m["path"] = str(sub)
+                    out.append(m)
+                except Exception:
+                    continue
+    return jsonify(out)
+
+
+@app.post("/api/ws/<ws>/surgery/shards/build")
+def surgery_shards_build(ws):
+    d = ws_dir(ws)
+    b = body()
+    raw_paths = [Path(str(p)).expanduser().resolve() for p in (b.get("paths") or []) if str(p).strip()]
+    if not raw_paths:
+        return err("Provide at least one local file path to shard.", 400)
+    missing = [str(p) for p in raw_paths if not p.is_file()]
+    if missing:
+        return err(f"File(s) not found: {', '.join(missing)}", 400)
+    shard_name = lrc._validate_name(str(b.get("name") or f"shard_{time.strftime('%Y%m%d_%H%M%S')}"))
+    keep_docs = max(1, _num_arg(b, "keep_docs", 10_000, int))
+    seq_len = max(16, min(4096, _num_arg(b, "seq_len", 512, int)))
+    dedup = bool(b.get("dedup", True))
+    target_texts = [str(x) for x in (b.get("target_texts") or []) if str(x).strip()] or None
+
+    def _build_shard(log, emit, cancel):
+        _, reader, _ = core.open_source(d, check=False)
+        meta = core.original_metadata(reader)
+        tok = tc.make_tokenizer(meta)
+        out_dir = d / "shards" / shard_name
+        res = dsc.build_streaming_shard(
+            raw_paths, out_dir, tok, meta,
+            target_docs=target_texts, keep_docs=keep_docs, seq_len=seq_len, dedup=dedup, log=log,
+        )
+        res["name"] = shard_name
+        res["path"] = str(out_dir)
+        return res
+
+    return job_response(start_job(_build_shard, stream=True, title=f"building packed shard '{shard_name}'", stoppable=True))
 
 
 @app.post("/api/ws/<ws>/surgery/lora/compose")

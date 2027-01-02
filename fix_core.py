@@ -60,43 +60,84 @@ def _weight_shape(model, name):
     return tuple(arr.shape) if arr is not None else None
 
 
-def edit_target(model, L, part="mlp"):
-    """{"part": mlp | attn, "kind": dense | shared | routed | attn, "tensor", "post": output norm or None, "ff": key length}
-    part="attn": the attention (or linear-attention / mixer) output matrix: attn_output, or ssm_out."""
+def edit_target(model, L, part="mlp", *, allow_nonlinear=False, allow_scaled=False, allow_post_norm_moe=False):
+    """{"part": mlp | attn, "kind": dense | shared | routed | attn | ssm_out | rwkv_ffn, "tensor", "post", "ff"}
+    Pass allow_nonlinear=True / allow_scaled=True / allow_post_norm_moe=True (or call edit_target_universal)
+    to unlock Gemma 4, Gemma 3n, Qwen3.8/4, Mamba, RWKV, scaled tensors & post-normed MoE layers."""
     if not 0 <= L < model.n_layer:
         raise ValueError(f"Layer must be 0–{model.n_layer - 1}")
+    nonlinear = False
     if not model.attribution_exact:
-        raise ValueError("In this architecture a layer's output reaches the answer through later mixing steps "
-                         "(Gemma 3n, Gemma 4, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet")
+        if not allow_nonlinear:
+            raise ValueError("In this architecture a layer's output reaches the answer through later mixing steps "
+                             "(Gemma 3n, Gemma 4, Qwen3.8 / Qwen4, NemoChonk, Inkling 2), so Fix answers can't edit it yet")
+        nonlinear = True
     if part == "attn":
-        return _attn_target(model, L)
+        tg = _attn_target(model, L, allow_scaled=allow_scaled, allow_nonlinear=allow_nonlinear)
+        tg["nonlinear"] = bool(tg.get("nonlinear") or nonlinear)
+        return tg
     post = model.post_norm_names(L)[1]
     if model.is_moe(L):
-        if post:
+        if post and not allow_post_norm_moe:
             raise ValueError(f"Layer {L}: a mixture-of-experts layer with an output norm isn't supported yet")
         sh_name = f"blk.{L}.ffn_down_shexp.weight"
         sh_shape = _weight_shape(model, sh_name)
         if sh_shape is not None and len(sh_shape) == 2:
             sh = model.T[sh_name] if not isinstance(model.T, tc.LazyWeights) else None
-            tg = {"kind": "shared", "tensor": sh_name, "post": None, "ff": int(sh_shape[1]), "W": sh}
+            tg = {"kind": "shared", "tensor": sh_name, "post": post, "ff": int(sh_shape[1]), "W": sh}
         else:
             dn_name = f"blk.{L}.ffn_down_exps.weight"
             dn_shape = _weight_shape(model, dn_name)
             if dn_shape is None or len(dn_shape) != 3:
                 raise ValueError(f"Layer {L} has no expert output matrix to edit")
             Dn = model.T[dn_name] if not isinstance(model.T, tc.LazyWeights) else None
-            tg = {"kind": "routed", "tensor": dn_name, "post": None, "ff": int(dn_shape[2]), "W": Dn}
+            tg = {"kind": "routed", "tensor": dn_name, "post": post, "ff": int(dn_shape[2]), "W": Dn}
     else:
         dn_name = f"blk.{L}.ffn_down.weight"
         w_shape = _weight_shape(model, dn_name)
+        kind = "dense"
         if w_shape is None or len(w_shape) != 2:
-            raise ValueError(f"Layer {L} has no MLP output matrix (ffn_down) to edit (Mamba / RWKV layers have none)")
+            if allow_nonlinear:
+                for alt_name, alt_kind in (
+                    (f"blk.{L}.ssm_out.weight", "ssm_out"),
+                    (f"blk.{L}.channel_mix.value.weight", "rwkv_ffn"),
+                    (f"blk.{L}.time_mix.output.weight", "rwkv_time"),
+                ):
+                    alt_sh = _weight_shape(model, alt_name)
+                    if alt_sh is not None and len(alt_sh) == 2:
+                        dn_name, w_shape, kind = alt_name, alt_sh, alt_kind
+                        nonlinear = True
+                        break
+            if w_shape is None or len(w_shape) != 2:
+                raise ValueError(f"Layer {L} has no MLP output matrix (ffn_down) to edit (Mamba / RWKV layers have none)")
         W = model.T[dn_name] if not isinstance(model.T, tc.LazyWeights) else None
-        tg = {"kind": "dense", "tensor": dn_name, "post": post, "ff": int(w_shape[1]), "W": W}
-    _refuse_scaled(model, tg["tensor"])
+        tg = {"kind": kind, "tensor": dn_name, "post": post, "ff": int(w_shape[1]), "W": W}
+    scale_t = _unwrap_scale(model, tg["tensor"])
+    if scale_t is not None and not allow_scaled:
+        _refuse_scaled(model, tg["tensor"])
+    tg["scale_tensor"] = scale_t
+    tg["nonlinear"] = nonlinear
     tg["part"] = "mlp"
     tg["layer"] = L
     return tg
+
+
+def edit_target_universal(model, L, part="mlp"):
+    """Universal edit_target supporting Gemma 4, 3n, Qwen3.8/4, Mamba, RWKV, scaled tensors & normed MoE."""
+    return edit_target(model, L, part=part, allow_nonlinear=True, allow_scaled=True, allow_post_norm_moe=True)
+
+
+def _unwrap_scale(model, name):
+    """Return separate scale tensor multiplying `name`, or None if unscaled."""
+    scaled = getattr(model, "scaled", ())
+    if name not in scaled:
+        return None
+    if isinstance(scaled, dict):
+        return scaled.get(name)
+    for cand in (name + ".scale", name[:-len("weight")] + "scale" if name.endswith("weight") else ""):
+        if cand and cand in model.T:
+            return model.T[cand]
+    return np.array(1.0, dtype=np.float32)
 
 
 def _refuse_scaled(model, name):
@@ -106,18 +147,22 @@ def _refuse_scaled(model, name):
                          "editing it. Pick another layer.")
 
 
-def _attn_target(model, L):
+def _attn_target(model, L, *, allow_scaled=False, allow_nonlinear=False):
+    nonlinear = False
     if type(model).block is not tc.Model.block:
-        raise ValueError(f"Layer {L}: attention edits need the standard layer layout (not hybrid Mamba / RWKV blocks)")
-    if isinstance(model.T, tc.LazyWeights):
-        name = next((c for c in (f"blk.{L}.attn_output.weight", f"blk.{L}.ssm_out.weight",
-                                 f"blk.{L}.shortconv.out_proj.weight") if c in model.T.shapes), None)
+        if not allow_nonlinear:
+            raise ValueError(f"Layer {L}: attention edits need the standard layer layout (not hybrid Mamba / RWKV blocks)")
+        nonlinear = True
+    if isinstance(model.T, tc.LazyWeights) or nonlinear:
+        cands = (f"blk.{L}.attn_output.weight", f"blk.{L}.ssm_out.weight",
+                 f"blk.{L}.shortconv.out_proj.weight", f"blk.{L}.time_mix.output.weight")
+        name = next((c for c in cands if _weight_shape(model, c) is not None), None)
         w_shape = _weight_shape(model, name) if name else None
         if name is None or w_shape is None or len(w_shape) != 2:
             raise ValueError(f"Layer {L} has no attention output matrix to edit")
-        W = None
+        W = None if isinstance(model.T, tc.LazyWeights) else model.T.get(name)
         b_name = name[:-len("weight")] + "bias"
-        b = model.T.get(b_name) if (name.endswith("weight") and b_name in model.T.shapes) else None
+        b = model.T.get(b_name) if (name.endswith("weight") and _weight_shape(model, b_name) is not None) else None
     else:
         W = model.out_proj(L)
         if W is None or getattr(W, "ndim", 0) != 2:
@@ -127,9 +172,167 @@ def _attn_target(model, L):
             raise ValueError(f"Layer {L}: can't find the attention output tensor")
         w_shape = tuple(W.shape)
         b = model.T.get(name[:-len("weight")] + "bias") if name.endswith("weight") else None
-    _refuse_scaled(model, name)
+    scale_t = _unwrap_scale(model, name)
+    if scale_t is not None and not allow_scaled:
+        _refuse_scaled(model, name)
     return {"part": "attn", "kind": "attn", "tensor": name, "post": model.post_norm_names(L)[0], "ff": int(w_shape[1]),
-            "W": W, "bias": b, "layer": L}
+            "W": W, "bias": b, "layer": L, "scale_tensor": scale_t, "nonlinear": nonlinear}
+
+
+def apply_scale_reparam(delta_eff, scale_tensor, eps=1e-6):
+    """Exact inverse scale re-parameterization: Delta_stored = Delta_eff / safe_scale."""
+    d_eff = np.asarray(delta_eff, dtype=np.float64)
+    if scale_tensor is None:
+        return d_eff
+    s = np.asarray(scale_tensor, dtype=np.float64)
+    if s.ndim == 1 and s.size == d_eff.shape[0]:
+        s = s[:, None]
+    elif s.ndim == 1 and s.size == d_eff.shape[1]:
+        s = s[None, :]
+    safe_s = np.where(np.abs(s) < eps, np.where(s < 0, -eps, eps), s)
+    return d_eff / safe_s
+
+
+def invert_post_norm_delta(y, z_target, gamma, eps=1e-6, iters=4, damp=1e-4):
+    """Damped Gauss-Newton RMSNorm inversion solving RMSNorm(y + dy; gamma) ≈ z_target."""
+    y64 = np.asarray(y, dtype=np.float64).reshape(-1)
+    zt = np.asarray(z_target, dtype=np.float64).reshape(-1)
+    g = np.asarray(gamma, dtype=np.float64).reshape(-1)
+    d = y64.size
+    dy = np.zeros_like(y64)
+
+    def _rms(v):
+        r = float(np.sqrt(np.mean(v * v) + float(eps)))
+        return g * (v / r), r
+
+    for _ in range(max(1, int(iters))):
+        yc = y64 + dy
+        zc, r = _rms(yc)
+        err = zt - zc
+        if float(np.linalg.norm(err)) < 1e-7:
+            break
+        # Exact RMSNorm Jacobian: J = diag(g)/r * (I - yc yc^T / (d * r^2))
+        gs = g / r
+        proj_c = yc / (float(np.sqrt(d)) * r)
+        # Apply J and solve (J^T J + damp I) step = J^T err via exact dense solve when d <= 512, else GD step
+        if d <= 512:
+            J = gs[:, None] * (np.eye(d, dtype=np.float64) - np.outer(proj_c, proj_c))
+            A = J.T @ J + float(damp) * np.eye(d, dtype=np.float64)
+            step = np.linalg.solve(A, J.T @ err)
+        else:
+            # Matrix-free J^T err step with optimal step-size alpha
+            ge = gs * err
+            jt_err = ge - proj_c * float(np.dot(proj_c, ge))
+            jt_j_s = gs * (jt_err - proj_c * float(np.dot(proj_c, jt_err)))
+            alpha = float(np.dot(jt_err, jt_err)) / (float(np.dot(jt_j_s, jt_j_s)) + float(damp) * float(np.dot(jt_err, jt_err)) + 1e-12)
+            step = alpha * jt_err
+        # Backtracking check
+        cur_norm = float(np.linalg.norm(err))
+        for bt in (1.0, 0.5, 0.25):
+            cand = dy + bt * step
+            if float(np.linalg.norm(zt - _rms(y64 + cand)[0])) < cur_norm:
+                dy = cand
+                break
+    return dy
+
+
+def solve_universal_nonlinear(
+    W_base,
+    K_goal,
+    eval_fn,
+    *,
+    K_protect=None,
+    rank=4,
+    steps=18,
+    lr=0.05,
+    reg_norm=1e-4,
+    seed=42,
+    scale_tensor=None,
+):
+    """Universal null-space constrained low-rank nonlinear surgery (for Gemma 4, 3n, Mamba, RWKV, scaled/normed blocks).
+
+    Parameterizes Delta_eff = U @ V^T @ P_null(K_protect) where P_null = I - U0 U0^T from AlphaEdit thin SVD,
+    optimizing tiny rank-r coordinates directly against exact nonlinear `eval_fn(W_eff) -> scalar_loss`!
+    Returns (delta_stored, info_dict).
+    """
+    import alpha_edit as _ae
+    import torch
+
+    W0 = np.asarray(W_base, dtype=np.float64)
+    d_out, d_in = W0.shape
+    r = max(1, min(int(rank), min(d_out, d_in)))
+    U0 = None
+    if K_protect is not None and np.asarray(K_protect).size > 0:
+        Kp = np.asarray(K_protect, dtype=np.float64)
+        if Kp.ndim == 1:
+            Kp = Kp[:, None]
+        if Kp.shape[0] != d_in and Kp.shape[1] == d_in:
+            Kp = Kp.T
+        U0, _ = _ae.fit_thin_basis(Kp, max_rank=min(64, d_in), energy_thresh=1e-10)
+
+    rng = np.random.default_rng(int(seed))
+    Kg = np.asarray(K_goal, dtype=np.float64)
+    if Kg.ndim == 1:
+        Kg = Kg[:, None]
+    if Kg.shape[0] != d_in and Kg.shape[1] == d_in:
+        Kg = Kg.T
+
+    # Initialize V strictly in the goal span projected orthogonal to protected keys K_protect
+    Q_v = Kg[:, :r] if Kg.shape[1] >= r else np.concatenate([Kg, rng.standard_normal((d_in, r - Kg.shape[1]))], axis=1)
+    if U0 is not None and U0.size > 0:
+        Q_v = Q_v - U0 @ (U0.T @ Q_v)
+    Q_v, _ = np.linalg.qr(Q_v, mode="reduced")
+    r_eff = Q_v.shape[1]
+    V_fixed = Q_v.T  # [r_eff, d_in], guaranteed V_fixed @ K_protect == 0!
+
+    # Optimize ONLY U [d_out, r_eff] — tiny vector! Uses PyTorch autograd if eval_fn accepts torch.Tensor, else SPSA.
+    W0_t = torch.tensor(W0, dtype=torch.float32)
+    V_t = torch.tensor(V_fixed, dtype=torch.float32)
+    U_p = torch.zeros((d_out, r_eff), dtype=torch.float32, requires_grad=True)
+    opt = torch.optim.Adam([U_p], lr=float(lr))
+
+    used_autograd = True
+    try:
+        test_l = eval_fn(W0_t + U_p @ V_t)
+        if not isinstance(test_l, torch.Tensor) or not test_l.requires_grad:
+            used_autograd = False
+    except Exception:
+        used_autograd = False
+
+    losses = []
+    if used_autograd:
+        for _ in range(max(1, int(steps))):
+            opt.zero_grad()
+            delta_t = U_p @ V_t
+            loss_t = eval_fn(W0_t + delta_t) + float(reg_norm) * delta_t.pow(2).sum()
+            loss_t.backward()
+            opt.step()
+            losses.append(float(loss_t.item()))
+        d_eff = (U_p.detach().double().numpy()) @ V_fixed
+    else:
+        U_np = np.zeros((d_out, r_eff), dtype=np.float64)
+        eps = 1e-3
+        for s_i in range(max(1, int(steps))):
+            Z = rng.choice([-1.0, 1.0], size=U_np.shape)
+            lp = float(eval_fn(W0 + (U_np + eps * Z) @ V_fixed))
+            lm = float(eval_fn(W0 + (U_np - eps * Z) @ V_fixed))
+            g = ((lp - lm) / (2.0 * eps)) * Z + 2.0 * float(reg_norm) * U_np
+            U_np -= float(lr) * g
+            losses.append(0.5 * (lp + lm))
+        d_eff = U_np @ V_fixed
+
+    if U0 is not None and U0.size > 0:
+        d_eff = _ae.proj_null_np(d_eff, U0)
+    d_stored = apply_scale_reparam(d_eff, scale_tensor)
+    prot_leak = float(np.linalg.norm(d_eff @ Kp)) if (K_protect is not None and np.asarray(K_protect).size > 0) else 0.0
+    return d_stored, {
+        "mode": "autograd" if used_autograd else "spsa_nullspace",
+        "rank": int(r_eff),
+        "init_loss": losses[0] if losses else None,
+        "final_loss": losses[-1] if losses else None,
+        "protected_leak": prot_leak,
+        "scale_reparam": scale_tensor is not None,
+    }
 
 
 def editable_layers(model, part="mlp"):
