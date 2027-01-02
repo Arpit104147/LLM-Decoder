@@ -1,0 +1,56 @@
+{
+  "model": "/home/arpit/.lmstudio/models/lmstudio-community/gemma-3-1B-it-QAT-GGUF/gemma-3-1B-it-QAT-Q4_0.gguf",
+  "ts": "2027-01-02 12:04:07",
+  "profiler": {
+    "top_16_25_fwd_ms": 159.2,
+    "cce_fwd_ms": 113.1,
+    "cce_bwd_ms": 296.1,
+    "cce_total_ms": 409.2,
+    "full_bwd_ms": 680.8,
+    "est_top_bwd_ms": 271.6,
+    "has_cce_bf16": true,
+    "has_quant_c": true
+  },
+  "showdown": {
+    "name": "hyperspeed_milora30",
+    "train_wall_s": 203.7,
+    "steps_done": 24,
+    "total_steps": 30,
+    "stopped_early": false,
+    "first_loss": 3.5254,
+    "final_loss": 0.3715,
+    "final_kl_weight": 0.1261,
+    "tok_s_avg": 25.2,
+    "tok_s_peak": 28.3,
+    "tok_s_final": 23.1,
+    "peak_rss_mb": 4468.0,
+    "lora_gguf_mb": 4.66,
+    "balanced_mb": 729.89,
+    "balanced_delta_mb": 42.84,
+    "balanced_delta_pct": 6.23,
+    "balanced_export_s": 13.64,
+    "edited_quants_balanced": {
+      "Q6_K": 5,
+      "Q8_0": 45
+    },
+    "word_boundary_hits_lora": 0,
+    "word_boundary_hits_merged": 0,
+    "recall_before_pct": 0.6,
+    "recall_after_pct": 43.5,
+    "merged_recall_pct": 43.6,
+    "ppl_drift_pct": 7.94,
+    "retention_verdict": "Natural & Sharp",
+    "truncated_qa": 1,
+    "verify_wall_s": 195.1,
+    "merge_check": {
+      "merged_file": "hyperspeed_milora30_balanced.gguf",
+      "engine": "llama",
+      "merged_recall_pct": 43.6,
+      "lora_vs_merged_f1_pct": 96.7,
+      "top1_agreement_pct": 100.0,
+      "max_logit_diff": 1.4251,
+      "tip": "Merge fidelity looks solid!"
+    },
+    "init_mode_saved": null
+  }
+}

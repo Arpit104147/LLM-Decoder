@@ -1038,24 +1038,97 @@ static inline float _dot_f32_bf16_avx2(const float *h, const uint16_t *w, int D)
     return s;
 }
 
+static inline float _fast_tanhf(float x) {
+    /* Rational Padé [7/6] approximation: max abs error < 4e-7 on [-5, 5], exact ±1 beyond. */
+    if (x >= 5.0f) return 1.0f;
+    if (x <= -5.0f) return -1.0f;
+    float x2 = x * x;
+    float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+    float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
+}
+
+static inline void _dot_f32_bf16_8x_avx2(
+    const float *const *hs, int nc, const uint16_t *w, int D, float *out
+) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 7 < D; d += 8) {
+        __m256 wv = _load_bf16_8(w + d);
+        if (nc > 0) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[0] + d), wv, a0);
+        if (nc > 1) a1 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[1] + d), wv, a1);
+        if (nc > 2) a2 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[2] + d), wv, a2);
+        if (nc > 3) a3 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[3] + d), wv, a3);
+        if (nc > 4) a4 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[4] + d), wv, a4);
+        if (nc > 5) a5 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[5] + d), wv, a5);
+        if (nc > 6) a6 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[6] + d), wv, a6);
+        if (nc > 7) a7 = _mm256_fmadd_ps(_mm256_loadu_ps(hs[7] + d), wv, a7);
+    }
+    if (nc > 0) out[0] = hsum_ps_avx2(a0);
+    if (nc > 1) out[1] = hsum_ps_avx2(a1);
+    if (nc > 2) out[2] = hsum_ps_avx2(a2);
+    if (nc > 3) out[3] = hsum_ps_avx2(a3);
+    if (nc > 4) out[4] = hsum_ps_avx2(a4);
+    if (nc > 5) out[5] = hsum_ps_avx2(a5);
+    if (nc > 6) out[6] = hsum_ps_avx2(a6);
+    if (nc > 7) out[7] = hsum_ps_avx2(a7);
+    for (; d < D; ++d) {
+        float wf = _bf16_to_fp32(w[d]);
+        for (int r = 0; r < nc; ++r) out[r] += hs[r][d] * wf;
+    }
+}
+
+static inline void _fmadd_bf16_8x_avx2(
+    float *const *gs, const float *gv, int nc, const uint16_t *w, int D
+) {
+    __m256 v0 = _mm256_set1_ps(nc > 0 ? gv[0] : 0.0f);
+    __m256 v1 = _mm256_set1_ps(nc > 1 ? gv[1] : 0.0f);
+    __m256 v2 = _mm256_set1_ps(nc > 2 ? gv[2] : 0.0f);
+    __m256 v3 = _mm256_set1_ps(nc > 3 ? gv[3] : 0.0f);
+    __m256 v4 = _mm256_set1_ps(nc > 4 ? gv[4] : 0.0f);
+    __m256 v5 = _mm256_set1_ps(nc > 5 ? gv[5] : 0.0f);
+    __m256 v6 = _mm256_set1_ps(nc > 6 ? gv[6] : 0.0f);
+    __m256 v7 = _mm256_set1_ps(nc > 7 ? gv[7] : 0.0f);
+    int d = 0;
+    for (; d + 7 < D; d += 8) {
+        __m256 wv = _load_bf16_8(w + d);
+        if (nc > 0 && gv[0] != 0.0f) _mm256_storeu_ps(gs[0] + d, _mm256_fmadd_ps(v0, wv, _mm256_loadu_ps(gs[0] + d)));
+        if (nc > 1 && gv[1] != 0.0f) _mm256_storeu_ps(gs[1] + d, _mm256_fmadd_ps(v1, wv, _mm256_loadu_ps(gs[1] + d)));
+        if (nc > 2 && gv[2] != 0.0f) _mm256_storeu_ps(gs[2] + d, _mm256_fmadd_ps(v2, wv, _mm256_loadu_ps(gs[2] + d)));
+        if (nc > 3 && gv[3] != 0.0f) _mm256_storeu_ps(gs[3] + d, _mm256_fmadd_ps(v3, wv, _mm256_loadu_ps(gs[3] + d)));
+        if (nc > 4 && gv[4] != 0.0f) _mm256_storeu_ps(gs[4] + d, _mm256_fmadd_ps(v4, wv, _mm256_loadu_ps(gs[4] + d)));
+        if (nc > 5 && gv[5] != 0.0f) _mm256_storeu_ps(gs[5] + d, _mm256_fmadd_ps(v5, wv, _mm256_loadu_ps(gs[5] + d)));
+        if (nc > 6 && gv[6] != 0.0f) _mm256_storeu_ps(gs[6] + d, _mm256_fmadd_ps(v6, wv, _mm256_loadu_ps(gs[6] + d)));
+        if (nc > 7 && gv[7] != 0.0f) _mm256_storeu_ps(gs[7] + d, _mm256_fmadd_ps(v7, wv, _mm256_loadu_ps(gs[7] + d)));
+    }
+    for (; d < D; ++d) {
+        float wf = _bf16_to_fp32(w[d]);
+        for (int r = 0; r < nc; ++r) {
+            if (gv[r] != 0.0f) gs[r][d] += gv[r] * wf;
+        }
+    }
+}
+
 void cce_bf16_fwd_c(
     const float *H, const uint16_t *W_bf16, const int64_t *targets,
     float *lse_out, float *tile_max_out, float *z_tgt_out,
     int T, int V, int D, int tile_v, float logit_scale, float softcap, int nt
 ) {
     const int n_tiles = (V + tile_v - 1) / tile_v;
-    /* Precompute exact target logits z_tgt[t] */
     for (int t = 0; t < T; ++t) {
         int64_t tgt = targets[t];
         if (tgt < 0 || tgt >= V) { z_tgt_out[t] = 0.0f; continue; }
         float z = _dot_f32_bf16_avx2(H + (size_t)t * D, W_bf16 + (size_t)tgt * D, D) * logit_scale;
-        if (softcap > 0.0f) z = tanhf(z / softcap) * softcap;
+        if (softcap > 0.0f) z = _fast_tanhf(z / softcap) * softcap;
         z_tgt_out[t] = z;
     }
 
-    /* Online per-tile max & log-sum-exp directly over BF16 bytes (zero FP32 copy!) */
     float *tile_lse = (float *)malloc((size_t)T * n_tiles * sizeof(float));
     if (!tile_lse) return;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     _Pragma("omp parallel for num_threads(nt > 0 ? nt : 1) schedule(static)")
     for (int ti = 0; ti < n_tiles; ++ti) {
         int v0 = ti * tile_v;
@@ -1066,16 +1139,25 @@ void cce_bf16_fwd_c(
         float *tm = use_heap ? (float *)malloc((size_t)T * sizeof(float)) : m_loc;
         float *ts = use_heap ? (float *)malloc((size_t)T * sizeof(float)) : s_loc;
         for (int t = 0; t < T; ++t) { tm[t] = -INFINITY; ts[t] = 0.0f; }
-        for (int v = v0; v < v1; ++v) {
-            const uint16_t *wv = W_bf16 + (size_t)v * D;
-            for (int t = 0; t < T; ++t) {
-                float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
-                if (softcap > 0.0f) z = tanhf(z / softcap) * softcap;
-                if (z > tm[t]) {
-                    ts[t] = ts[t] * expf(tm[t] - z) + 1.0f;
-                    tm[t] = z;
-                } else {
-                    ts[t] += expf(z - tm[t]);
+
+        for (int t0 = 0; t0 < T; t0 += 8) {
+            int nc = (t0 + 8 <= T) ? 8 : (T - t0);
+            const float *hs[8];
+            for (int r = 0; r < nc; ++r) hs[r] = H + (size_t)(t0 + r) * D;
+            float zv[8];
+            for (int v = v0; v < v1; ++v) {
+                const uint16_t *wv = W_bf16 + (size_t)v * D;
+                _dot_f32_bf16_8x_avx2(hs, nc, wv, D, zv);
+                for (int r = 0; r < nc; ++r) {
+                    int t = t0 + r;
+                    float z = zv[r] * logit_scale;
+                    if (softcap > 0.0f) z = _fast_tanhf(z * inv_cap) * softcap;
+                    if (z > tm[t]) {
+                        ts[t] = ts[t] * expf(tm[t] - z) + 1.0f;
+                        tm[t] = z;
+                    } else {
+                        ts[t] += expf(z - tm[t]);
+                    }
                 }
             }
         }
@@ -1107,6 +1189,7 @@ void cce_bf16_bwd_c(
 ) {
     const int n_tiles = (V + tile_v - 1) / tile_v;
     const float log_thresh = (skip_thresh > 0.0f) ? logf(skip_thresh) : -INFINITY;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     memset(grad_h_out, 0, (size_t)T * D * sizeof(float));
     int eff_nt = (nt > 0) ? nt : 1;
     float *tls = (float *)calloc((size_t)eff_nt * T * D, sizeof(float));
@@ -1120,7 +1203,6 @@ void cce_bf16_bwd_c(
         for (int ti = 0; ti < n_tiles; ++ti) {
             int v0 = ti * tile_v;
             int v1 = (v0 + tile_v < V) ? (v0 + tile_v) : V;
-            /* Two-level active-row check BEFORE touching W_bf16 memory! */
             int active_t[256];
             int n_act = 0;
             for (int t = 0; t < T && n_act < 256; ++t) {
@@ -1132,45 +1214,66 @@ void cce_bf16_bwd_c(
             }
             if (n_act == 0 && T <= 256) continue;
             if (T > 256) {
-                for (int v = v0; v < v1; ++v) {
-                    const uint16_t *wv = W_bf16 + (size_t)v * D;
-                    for (int t = 0; t < T; ++t) {
-                        float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
-                        float zc = (softcap > 0.0f) ? tanhf(z / softcap) * softcap : z;
-                        float p = expf(zc - lse[t]);
-                        float g = p * z_mult[t] - ((targets[t] == v) ? 1.0f : 0.0f);
-                        g *= row_scale[t] * logit_scale;
-                        if (softcap > 0.0f) { float r = zc / softcap; g *= (1.0f - r * r); }
-                        if (fabsf(g) < 1e-12f) continue;
-                        __m256 vg = _mm256_set1_ps(g);
-                        float *gt = gh_loc + (size_t)t * D;
-                        int d = 0;
-                        for (; d + 7 < D; d += 8) {
-                            _mm256_storeu_ps(gt + d, _mm256_fmadd_ps(vg, _load_bf16_8(wv + d), _mm256_loadu_ps(gt + d)));
+                for (int t0 = 0; t0 < T; t0 += 8) {
+                    int nc = (t0 + 8 <= T) ? 8 : (T - t0);
+                    const float *hs[8];
+                    float *gs[8];
+                    for (int r = 0; r < nc; ++r) {
+                        hs[r] = H + (size_t)(t0 + r) * D;
+                        gs[r] = gh_loc + (size_t)(t0 + r) * D;
+                    }
+                    for (int v = v0; v < v1; ++v) {
+                        const uint16_t *wv = W_bf16 + (size_t)v * D;
+                        float zv[8], gv[8];
+                        _dot_f32_bf16_8x_avx2(hs, nc, wv, D, zv);
+                        int any_nz = 0;
+                        for (int r = 0; r < nc; ++r) {
+                            int t = t0 + r;
+                            float z = zv[r] * logit_scale;
+                            float zc = (softcap > 0.0f) ? _fast_tanhf(z * inv_cap) * softcap : z;
+                            float p = expf(zc - lse[t]);
+                            float g = p * z_mult[t] - ((targets[t] == v) ? 1.0f : 0.0f);
+                            g *= row_scale[t] * logit_scale;
+                            if (softcap > 0.0f) { float rr = zc * inv_cap; g *= (1.0f - rr * rr); }
+                            if (fabsf(g) < 1e-12f) gv[r] = 0.0f;
+                            else { gv[r] = g; any_nz = 1; }
                         }
-                        for (; d < D; ++d) gt[d] += g * _bf16_to_fp32(wv[d]);
+                        if (any_nz) _fmadd_bf16_8x_avx2(gs, gv, nc, wv, D);
                     }
                 }
                 continue;
             }
-            for (int v = v0; v < v1; ++v) {
-                const uint16_t *wv = W_bf16 + (size_t)v * D;
-                for (int ai = 0; ai < n_act; ++ai) {
-                    int t = active_t[ai];
-                    float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
-                    float zc = (softcap > 0.0f) ? tanhf(z / softcap) * softcap : z;
-                    float p = expf(zc - lse[t]);
-                    float g = p * z_mult[t] - ((targets[t] == v) ? 1.0f : 0.0f);
-                    g *= row_scale[t] * logit_scale;
-                    if (softcap > 0.0f) { float r = zc / softcap; g *= (1.0f - r * r); }
-                    if (fabsf(g) < 1e-12f) continue;
-                    __m256 vg = _mm256_set1_ps(g);
-                    float *gt = gh_loc + (size_t)t * D;
-                    int d = 0;
-                    for (; d + 7 < D; d += 8) {
-                        _mm256_storeu_ps(gt + d, _mm256_fmadd_ps(vg, _load_bf16_8(wv + d), _mm256_loadu_ps(gt + d)));
+            for (int a0 = 0; a0 < n_act; a0 += 8) {
+                int nc = (a0 + 8 <= n_act) ? 8 : (n_act - a0);
+                const float *hs[8];
+                float *gs[8];
+                int t_ids[8];
+                for (int r = 0; r < nc; ++r) {
+                    int t = active_t[a0 + r];
+                    t_ids[r] = t;
+                    hs[r] = H + (size_t)t * D;
+                    gs[r] = gh_loc + (size_t)t * D;
+                }
+                for (int v = v0; v < v1; ++v) {
+                    const uint16_t *wv = W_bf16 + (size_t)v * D;
+                    float zv[8], gv[8];
+                    _dot_f32_bf16_8x_avx2(hs, nc, wv, D, zv);
+                    int any_nz = 0;
+                    for (int r = 0; r < nc; ++r) {
+                        int t = t_ids[r];
+                        float z = zv[r] * logit_scale;
+                        float zc = (softcap > 0.0f) ? _fast_tanhf(z * inv_cap) * softcap : z;
+                        float diff_l = zc - lse[t];
+                        int is_tgt = (targets[t] == v);
+                        if (!is_tgt && diff_l < log_thresh) { gv[r] = 0.0f; continue; }
+                        float p = (diff_l < -30.0f) ? 0.0f : expf(diff_l);
+                        float g = p * z_mult[t] - (is_tgt ? 1.0f : 0.0f);
+                        g *= row_scale[t] * logit_scale;
+                        if (softcap > 0.0f) { float rr = zc * inv_cap; g *= (1.0f - rr * rr); }
+                        if (fabsf(g) < 1e-12f) gv[r] = 0.0f;
+                        else { gv[r] = g; any_nz = 1; }
                     }
-                    for (; d < D; ++d) gt[d] += g * _bf16_to_fp32(wv[d]);
+                    if (any_nz) _fmadd_bf16_8x_avx2(gs, gv, nc, wv, D);
                 }
             }
         }

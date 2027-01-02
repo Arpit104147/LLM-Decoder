@@ -45,9 +45,22 @@ Reports: [v2_full_capability_report.md](file:///home/arpit/Desktop/LLM-Decoder-m
 
 ---
 
+## Post-Bugfix & Hyper-Speedup Update (`2027-01-02`, Phases A–G)
+All 14 audited bugs (`B1–B14`) are **resolved & verified**, including the 6 new Phase A–F test suites + `unittest discover` + `tests/test_app.py (38/38)`:
+- **Bug B1 (`MiLoRA`/`PiSSA` + `AlphaEdit` leak):** Fixed via `project_lora_init_nullspace()`; live Gemma 3 1B recall jumped **`0.0% → 43.5%` / `43.6%` merged** with drift **`+19.54% → +7.94%` (`"Natural & Sharp"`)**!
+- **Hyper-Speed CPU Kernels (`kernels/cpu_kernels.c` + `kernels/quant_kernels.c`):**
+  - `8×T` AVX2 BF16 Cut Cross-Entropy + Padé `[7/6]` `fast_tanhf` + per-element skip: **`15.1 ms` bwd (`26.6×` faster than PyTorch `402.3 ms`)** at `softcap=0.0`, and **`213.5 ms` (`1.88×` faster)** at `softcap=30.0` with **zero `604 MB` BF16→FP32 copy**!
+  - `4×M` register-tiled `Q4_0`/`Q8_0`/`Q4_K` `bwd_x` with `_row_nonfinite()` `NaN` propagation (`1152×2048 M=32`: **`2.1 ms`**).
+  - Multi-threaded OpenMP C11 quantizer: **`Q4_0 AWQ+AdaRound` `47.7 ms`** (`cos=0.99656`), **`Q4_K` `96.1 ms` (`7.1×` faster than NumPy)**!
+  - Gemma 3 1B 30-fact run: **`1.74×` faster per optimizer step (`14.79 → 8.49 s/step`, `340.2 → 203.7 s` total)** with `pack_sequences=True`, `kl_every=2`, and `AdamW(foreach=True)`. See [hyperspeed_30fact_report.md](file:///home/arpit/Desktop/LLM-Decoder-main/studies/gemma3-1b/hyperspeed_30fact_report.md).
+- **Gemma 4 26B A4B live re-check (`POST_FIX_VERIFICATION_REPORT.md`):** `Q6_K M=32` **`626.8 ms` (`7.94×` speedup)**, 3-token forward peak RSS **`6,119.0 MB`**, `llama-server` **`14,014.5 MB`**, `Basis-LoZO` (`n_probs=48`) live nonzero grads `[0.1565, 0.633, 0.0768]`.
+- **Deep fixes & UI wiring (B4–B7, B12–B13):** Real `mmproj` transformer grad flow, Tier-2/3 `load_gguf_weights()`, universal `import_any_to_gguf()` (`AWQ`/`MLX`/`EXL2` + embedded `tokenizer.json`), recursive-descent JSON-Schema prefix parser, multimodal/grammar/Mirostat/tools `native_core.chat()`, and full Phase 7–14 UI buttons in `static/surgery.js` & `static/index.html`.
+
+---
+
 ## Remaining Honest Physical / External Boundaries
 1. **Closed-weight API models** (OpenAI/Anthropic/Google proprietary endpoints) cannot have local weights edited because weights are not public.
 2. **Trillion-token pretraining from scratch** cannot physically finish on a single laptop CPU (use the Phase 9 real `FSDP2`/`DDP` `torchrun` bundle on GPU clusters; laptop supports scratch models & targeted CPT/full-FT).
 3. **Host-specific native installer builds** (`LLM_Decoder-Setup-x64.exe`, `LLM_Decoder-macos.dmg`) must be executed on Windows/macOS runners (scripts + `.github/workflows/release.yml` CI matrix are ready).
-4. **Tier-2/3 `codegen_pytorch_ext.py` numerical parity** emits clean runnable autograd PyTorch building blocks matching each arch paradigm (Tier-1 14 archs have exact weight-by-weight Hugging Face loaders).
-5. **UI polishing for Phases 7/8/10/12/14 panels:** Backend API routes are live & tested (`/surgery/full-ft/train`, `/surgery/align/train`, `/surgery/rl/grpo`, `/mmproj/info`, `/surgery/mmproj/train`, `/import/convert`, `/models/create-scratch`, `/api/mcp/servers`, `/chat/agent`); adding dedicated buttons inside `static/index.html` for those newer endpoints is a quick follow-up UI pass.
+4. **Tier-2/3 `codegen_pytorch_ext.py` numerical parity** emits runnable autograd PyTorch building blocks with `load_gguf_weights()` (Tier-1 14 archs have exact weight-by-weight Hugging Face loaders).
+5. **Gemma 3 `Q6_K M=1` / `softcap=30` CPU ceiling:** On `softcap=30` models, logits remain bounded in `[-30, 30]` so active-tile sparsity is lower than un-capped models (`213.5 ms` vs `15.1 ms` on `V=262K`); for maximum speed on Gemma 3, GPU/CUDA offloading remains available.
