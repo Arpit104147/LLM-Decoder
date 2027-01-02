@@ -33,7 +33,7 @@ class TestPhase8AlignmentRL(unittest.TestCase):
         logp_full = F.log_softmax(h2 @ w.T, dim=-1)
         mask = tgt >= 0
         lp_ref = torch.where(mask, logp_full.gather(1, tgt.clamp(min=0)[:, None]).squeeze(1), torch.zeros_like(lp_cce))
-        self.assertLess(float((lp_cce - lp_ref).abs().max()), 1e-5)
+        self.assertLess(float((lp_cce - lp_ref).detach().abs().max()), 1e-5)
 
         (lp_cce * torch.tensor([0.0, 1.0, -0.5, 2.0, 0.0, 0.7])).sum().backward()
         (lp_ref * torch.tensor([0.0, 1.0, -0.5, 2.0, 0.0, 0.7])).sum().backward()

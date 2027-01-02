@@ -40,6 +40,12 @@ if [ -d "$ROOT/kernels" ]; then
             "$AD/usr/app/kernels/cpu_kernels.c" \
             -o "$AD/usr/app/kernels/libllmd_cpu_portable.so" -lm || true
     fi
+    if command -v gcc >/dev/null 2>&1 && [ -f "$AD/usr/app/kernels/quant_kernels.c" ]; then
+        echo "Prebuilding portable OpenMP quantizer library…"
+        gcc -O3 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC \
+            "$AD/usr/app/kernels/quant_kernels.c" \
+            -o "$AD/usr/app/kernels/libllmd_quant_portable.so" -lm || true
+    fi
 fi
 cp "$ROOT/packaging/launcher.py" "$AD/usr/app/"
 install -m 755 "$ROOT/packaging/AppRun" "$AD/AppRun"

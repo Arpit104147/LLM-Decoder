@@ -230,31 +230,100 @@ void q4_0_gemm_fwd(const float *X, const uint8_t *W_q4, float *Y, int M, int N, 
     free(Xq);
 }
 
+static inline void fmadd_u8_bias8_4x32(
+    float *dst0, float *dst1, float *dst2, float *dst3,
+    int mc, __m256i wu, const float sc[4], const float bi[4]
+) {
+    /* Unpack 32 uint8 weights -> 4x8 float32 registers ONCE, then FMADD into up to 4 gradient rows! */
+    __m128i lo16 = _mm256_castsi256_si128(wu);
+    __m128i hi16 = _mm256_extracti128_si256(wu, 1);
+    __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo16));
+    __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo16, 8)));
+    __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi16));
+    __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi16, 8)));
+    float *dsts[4] = {dst0, dst1, dst2, dst3};
+    for (int r = 0; r < mc; ++r) {
+        if (sc[r] == 0.0f && bi[r] == 0.0f) continue;
+        __m256 vs = _mm256_set1_ps(sc[r]);
+        __m256 vb = _mm256_set1_ps(bi[r]);
+        float *d = dsts[r];
+        _mm256_storeu_ps(d +  0, _mm256_add_ps(_mm256_loadu_ps(d +  0), _mm256_fmadd_ps(w0, vs, vb)));
+        _mm256_storeu_ps(d +  8, _mm256_add_ps(_mm256_loadu_ps(d +  8), _mm256_fmadd_ps(w1, vs, vb)));
+        _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(d + 16), _mm256_fmadd_ps(w2, vs, vb)));
+        _mm256_storeu_ps(d + 24, _mm256_add_ps(_mm256_loadu_ps(d + 24), _mm256_fmadd_ps(w3, vs, vb)));
+    }
+}
+
+static inline void fmadd_i8_4x32(
+    float *dst0, float *dst1, float *dst2, float *dst3,
+    int mc, __m256i wi, const float sc[4]
+) {
+    __m128i lo16 = _mm256_castsi256_si128(wi);
+    __m128i hi16 = _mm256_extracti128_si256(wi, 1);
+    __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16));
+    __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8)));
+    __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16));
+    __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8)));
+    float *dsts[4] = {dst0, dst1, dst2, dst3};
+    for (int r = 0; r < mc; ++r) {
+        if (sc[r] == 0.0f) continue;
+        __m256 vs = _mm256_set1_ps(sc[r]);
+        float *d = dsts[r];
+        _mm256_storeu_ps(d +  0, _mm256_fmadd_ps(w0, vs, _mm256_loadu_ps(d +  0)));
+        _mm256_storeu_ps(d +  8, _mm256_fmadd_ps(w1, vs, _mm256_loadu_ps(d +  8)));
+        _mm256_storeu_ps(d + 16, _mm256_fmadd_ps(w2, vs, _mm256_loadu_ps(d + 16)));
+        _mm256_storeu_ps(d + 24, _mm256_fmadd_ps(w3, vs, _mm256_loadu_ps(d + 24)));
+    }
+}
+
 void q4_0_gemm_bwd_x(const float *G, const uint8_t *W_q4, float *dX, int M, int N, int K, int n_threads) {
     const int nb = K / 32;
     const size_t row_bytes = (size_t)nb * 18;
+    if (M <= 0 || N <= 0) return;
+    const int n_tiles = (M + 3) / 4;
     #pragma omp parallel for num_threads(n_threads) schedule(guided, 1)
-    for (int m = 0; m < M; ++m) {
-        float *dx_row = dX + (size_t)m * K;
-        memset(dx_row, 0, (size_t)K * sizeof(float));
-        const float *g_row = G + (size_t)m * N;
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        int m0 = ti * 4;
+        int mc = (m0 + 4 <= M) ? 4 : (M - m0);
+        int bad[4] = {0, 0, 0, 0};
+        float *dx[4] = {NULL, NULL, NULL, NULL};
+        for (int r = 0; r < mc; ++r) {
+            dx[r] = dX + (size_t)(m0 + r) * K;
+            const float *gr = G + (size_t)(m0 + r) * N;
+            for (int n = 0; n < N; ++n) { if (!isfinite(gr[n])) { bad[r] = 1; break; } }
+            if (bad[r]) { for (int k = 0; k < K; ++k) dx[r][k] = NAN; }
+            else memset(dx[r], 0, (size_t)K * sizeof(float));
+        }
+        int any_good = 0;
+        for (int r = 0; r < mc; ++r) if (!bad[r]) any_good = 1;
+        if (!any_good) continue;
         for (int n = 0; n < N; ++n) {
-            float gn = g_row[n];
-            if (gn == 0.0f) continue;
+            float gv[4] = {0, 0, 0, 0};
+            int nz = 0;
+            for (int r = 0; r < mc; ++r) {
+                if (!bad[r]) { gv[r] = G[(size_t)(m0 + r) * N + n]; if (gv[r] != 0.0f) nz = 1; }
+            }
+            if (!nz) continue;
             const uint8_t *wrow = W_q4 + (size_t)n * row_bytes;
             for (int b = 0; b < nb; ++b) {
                 const uint8_t *blk = wrow + (size_t)b * 18;
-                uint16_t dh;
-                memcpy(&dh, blk, 2);
-                float sc = gn * fp16_to_fp32(dh);
+                uint16_t dh; memcpy(&dh, blk, 2);
+                float dw = fp16_to_fp32(dh);
+                float sc[4], bi[4];
+                for (int r = 0; r < mc; ++r) { sc[r] = gv[r] * dw; bi[r] = -8.0f * sc[r]; }
                 __m256i wu = unpack_q4_32(blk + 2);
-                fmadd_u8_bias8_32(dx_row + b * 32, wu, sc, -8.0f * sc);
+                int off = b * 32;
+                fmadd_u8_bias8_4x32(
+                    dx[0] ? dx[0] + off : NULL, dx[1] ? dx[1] + off : NULL,
+                    dx[2] ? dx[2] + off : NULL, dx[3] ? dx[3] + off : NULL,
+                    mc, wu, sc, bi
+                );
             }
         }
     }
 }
 
-/* ================================================================ Q8_0 */
+/* ================================================================ Q8_0 (4xM tiled fwd + bwd_x) */
 
 void q8_0_gemm_fwd(const float *X, const uint8_t *W_q8, float *Y, int M, int N, int K, int n_threads) {
     const int nb = K / 32;
@@ -265,19 +334,34 @@ void q8_0_gemm_fwd(const float *X, const uint8_t *W_q8, float *Y, int M, int N, 
     #pragma omp parallel for num_threads(n_threads) schedule(guided, 4)
     for (int n = 0; n < N; ++n) {
         const uint8_t *wrow = W_q8 + (size_t)n * row_bytes;
-        for (int m = 0; m < M; ++m) {
+        int m0 = 0;
+        for (; m0 + 3 < M; m0 += 4) {
+            const q8_act_blk *x0 = Xq + (size_t)(m0 + 0) * nb;
+            const q8_act_blk *x1 = Xq + (size_t)(m0 + 1) * nb;
+            const q8_act_blk *x2 = Xq + (size_t)(m0 + 2) * nb;
+            const q8_act_blk *x3 = Xq + (size_t)(m0 + 3) * nb;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t *blk = wrow + (size_t)b * 34;
+                uint16_t dh; memcpy(&dh, blk, 2);
+                float dw = fp16_to_fp32(dh);
+                __m256i wi = _mm256_loadu_si256((const __m256i *)(blk + 2));
+                if (isnan(x0[b].d)) a0 = NAN; else if (!isnan(a0)) a0 += (dw * x0[b].d) * (float)dot_i8_i8_32(wi, _mm256_loadu_si256((const __m256i *)x0[b].qs));
+                if (isnan(x1[b].d)) a1 = NAN; else if (!isnan(a1)) a1 += (dw * x1[b].d) * (float)dot_i8_i8_32(wi, _mm256_loadu_si256((const __m256i *)x1[b].qs));
+                if (isnan(x2[b].d)) a2 = NAN; else if (!isnan(a2)) a2 += (dw * x2[b].d) * (float)dot_i8_i8_32(wi, _mm256_loadu_si256((const __m256i *)x2[b].qs));
+                if (isnan(x3[b].d)) a3 = NAN; else if (!isnan(a3)) a3 += (dw * x3[b].d) * (float)dot_i8_i8_32(wi, _mm256_loadu_si256((const __m256i *)x3[b].qs));
+            }
+            Y[(size_t)(m0 + 0) * N + n] = a0; Y[(size_t)(m0 + 1) * N + n] = a1;
+            Y[(size_t)(m0 + 2) * N + n] = a2; Y[(size_t)(m0 + 3) * N + n] = a3;
+        }
+        for (int m = m0; m < M; ++m) {
             const q8_act_blk *xm = Xq + (size_t)m * nb;
             float acc = 0.0f;
             for (int b = 0; b < nb; ++b) {
                 if (isnan(xm[b].d)) { acc = NAN; break; }
                 const uint8_t *blk = wrow + (size_t)b * 34;
-                uint16_t dh;
-                memcpy(&dh, blk, 2);
-                float dw = fp16_to_fp32(dh);
-                __m256i wi = _mm256_loadu_si256((const __m256i *)(blk + 2));
-                __m256i xi = _mm256_loadu_si256((const __m256i *)xm[b].qs);
-                int32_t dot = dot_i8_i8_32(wi, xi);
-                acc += (dw * xm[b].d) * (float)dot;
+                uint16_t dh; memcpy(&dh, blk, 2);
+                acc += (fp16_to_fp32(dh) * xm[b].d) * (float)dot_i8_i8_32(_mm256_loadu_si256((const __m256i *)(blk + 2)), _mm256_loadu_si256((const __m256i *)xm[b].qs));
             }
             Y[(size_t)m * N + n] = acc;
         }
@@ -288,22 +372,45 @@ void q8_0_gemm_fwd(const float *X, const uint8_t *W_q8, float *Y, int M, int N, 
 void q8_0_gemm_bwd_x(const float *G, const uint8_t *W_q8, float *dX, int M, int N, int K, int n_threads) {
     const int nb = K / 32;
     const size_t row_bytes = (size_t)nb * 34;
+    if (M <= 0 || N <= 0) return;
+    const int n_tiles = (M + 3) / 4;
     #pragma omp parallel for num_threads(n_threads) schedule(guided, 1)
-    for (int m = 0; m < M; ++m) {
-        float *dx_row = dX + (size_t)m * K;
-        memset(dx_row, 0, (size_t)K * sizeof(float));
-        const float *g_row = G + (size_t)m * N;
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        int m0 = ti * 4;
+        int mc = (m0 + 4 <= M) ? 4 : (M - m0);
+        int bad[4] = {0, 0, 0, 0};
+        float *dx[4] = {NULL, NULL, NULL, NULL};
+        for (int r = 0; r < mc; ++r) {
+            dx[r] = dX + (size_t)(m0 + r) * K;
+            const float *gr = G + (size_t)(m0 + r) * N;
+            for (int n = 0; n < N; ++n) { if (!isfinite(gr[n])) { bad[r] = 1; break; } }
+            if (bad[r]) { for (int k = 0; k < K; ++k) dx[r][k] = NAN; }
+            else memset(dx[r], 0, (size_t)K * sizeof(float));
+        }
+        int any_good = 0;
+        for (int r = 0; r < mc; ++r) if (!bad[r]) any_good = 1;
+        if (!any_good) continue;
         for (int n = 0; n < N; ++n) {
-            float gn = g_row[n];
-            if (gn == 0.0f) continue;
+            float gv[4] = {0, 0, 0, 0};
+            int nz = 0;
+            for (int r = 0; r < mc; ++r) {
+                if (!bad[r]) { gv[r] = G[(size_t)(m0 + r) * N + n]; if (gv[r] != 0.0f) nz = 1; }
+            }
+            if (!nz) continue;
             const uint8_t *wrow = W_q8 + (size_t)n * row_bytes;
             for (int b = 0; b < nb; ++b) {
                 const uint8_t *blk = wrow + (size_t)b * 34;
-                uint16_t dh;
-                memcpy(&dh, blk, 2);
-                float sc = gn * fp16_to_fp32(dh);
+                uint16_t dh; memcpy(&dh, blk, 2);
+                float dw = fp16_to_fp32(dh);
+                float sc[4];
+                for (int r = 0; r < mc; ++r) sc[r] = gv[r] * dw;
                 __m256i wi = _mm256_loadu_si256((const __m256i *)(blk + 2));
-                fmadd_i8_32(dx_row + b * 32, wi, sc);
+                int off = b * 32;
+                fmadd_i8_4x32(
+                    dx[0] ? dx[0] + off : NULL, dx[1] ? dx[1] + off : NULL,
+                    dx[2] ? dx[2] + off : NULL, dx[3] ? dx[3] + off : NULL,
+                    mc, wi, sc
+                );
             }
         }
     }
@@ -368,23 +475,38 @@ void q4_k_gemm_fwd(const float *X, const uint8_t *W_q4k, float *Y, int M, int N,
 void q4_k_gemm_bwd_x(const float *G, const uint8_t *W_q4k, float *dX, int M, int N, int K, int n_threads) {
     const int nsb = K / 256;
     const size_t row_bytes = (size_t)nsb * 144;
+    if (M <= 0 || N <= 0) return;
     const __m256i low_mask = _mm256_set1_epi8(0x0F);
+    const int n_tiles = (M + 3) / 4;
     #pragma omp parallel for num_threads(n_threads) schedule(guided, 1)
-    for (int m = 0; m < M; ++m) {
-        float *dx_row = dX + (size_t)m * K;
-        memset(dx_row, 0, (size_t)K * sizeof(float));
-        const float *g_row = G + (size_t)m * N;
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        int m0 = ti * 4;
+        int mc = (m0 + 4 <= M) ? 4 : (M - m0);
+        int bad[4] = {0, 0, 0, 0};
+        float *dx[4] = {NULL, NULL, NULL, NULL};
+        for (int r = 0; r < mc; ++r) {
+            dx[r] = dX + (size_t)(m0 + r) * K;
+            const float *gr = G + (size_t)(m0 + r) * N;
+            for (int n = 0; n < N; ++n) { if (!isfinite(gr[n])) { bad[r] = 1; break; } }
+            if (bad[r]) { for (int k = 0; k < K; ++k) dx[r][k] = NAN; }
+            else memset(dx[r], 0, (size_t)K * sizeof(float));
+        }
+        int any_good = 0;
+        for (int r = 0; r < mc; ++r) if (!bad[r]) any_good = 1;
+        if (!any_good) continue;
         for (int n = 0; n < N; ++n) {
-            float gn = g_row[n];
-            if (gn == 0.0f) continue;
+            float gv[4] = {0, 0, 0, 0};
+            int nz = 0;
+            for (int r = 0; r < mc; ++r) {
+                if (!bad[r]) { gv[r] = G[(size_t)(m0 + r) * N + n]; if (gv[r] != 0.0f) nz = 1; }
+            }
+            if (!nz) continue;
             const uint8_t *wrow = W_q4k + (size_t)n * row_bytes;
             for (int sb = 0; sb < nsb; ++sb) {
                 const uint8_t *blk = wrow + (size_t)sb * 144;
                 uint16_t dh, dmh;
-                memcpy(&dh, blk, 2);
-                memcpy(&dmh, blk + 2, 2);
-                float d = gn * fp16_to_fp32(dh);
-                float dmin = gn * fp16_to_fp32(dmh);
+                memcpy(&dh, blk, 2); memcpy(&dmh, blk + 2, 2);
+                float d_base = fp16_to_fp32(dh), dmin_base = fp16_to_fp32(dmh);
                 uint8_t sc[8], mn[8];
                 unpack_q4k_scales(blk + 4, sc, mn);
                 const uint8_t *qs = blk + 16;
@@ -392,8 +514,24 @@ void q4_k_gemm_bwd_x(const float *G, const uint8_t *W_q4k, float *dX, int M, int
                     __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
                     __m256i q_lo = _mm256_and_si256(raw, low_mask);
                     __m256i q_hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), low_mask);
-                    fmadd_u8_bias8_32(dx_row + sb * 256 + c * 64,      q_lo, d * (float)sc[c * 2],     -dmin * (float)mn[c * 2]);
-                    fmadd_u8_bias8_32(dx_row + sb * 256 + c * 64 + 32, q_hi, d * (float)sc[c * 2 + 1], -dmin * (float)mn[c * 2 + 1]);
+                    float s0[4], b0[4], s1[4], b1[4];
+                    for (int r = 0; r < mc; ++r) {
+                        s0[r] = gv[r] * d_base * (float)sc[c * 2];
+                        b0[r] = -gv[r] * dmin_base * (float)mn[c * 2];
+                        s1[r] = gv[r] * d_base * (float)sc[c * 2 + 1];
+                        b1[r] = -gv[r] * dmin_base * (float)mn[c * 2 + 1];
+                    }
+                    int o0 = sb * 256 + c * 64, o1 = o0 + 32;
+                    fmadd_u8_bias8_4x32(
+                        dx[0] ? dx[0] + o0 : NULL, dx[1] ? dx[1] + o0 : NULL,
+                        dx[2] ? dx[2] + o0 : NULL, dx[3] ? dx[3] + o0 : NULL,
+                        mc, q_lo, s0, b0
+                    );
+                    fmadd_u8_bias8_4x32(
+                        dx[0] ? dx[0] + o1 : NULL, dx[1] ? dx[1] + o1 : NULL,
+                        dx[2] ? dx[2] + o1 : NULL, dx[3] ? dx[3] + o1 : NULL,
+                        mc, q_hi, s1, b1
+                    );
                 }
             }
         }
@@ -445,6 +583,31 @@ void q6_k_gemm_fwd(const float *X, const uint8_t *W_q6k, float *Y, int M, int N,
     const int nsb = K / 256;
     const size_t row_bytes = (size_t)nsb * 210;
     if (M <= 0 || N <= 0) return;
+
+    /* Fast branchless M == 1 path (fixes B8: avoids 4xM/stack loop overhead on single-token decode) */
+    if (M == 1) {
+        int bad = 0;
+        for (int k = 0; k < K; ++k) if (!isfinite(X[k])) { bad = 1; break; }
+        if (bad) { for (int n = 0; n < N; ++n) Y[n] = NAN; return; }
+        #pragma omp parallel num_threads(n_threads)
+        {
+            float w256[256] __attribute__((aligned(32)));
+            #pragma omp for schedule(static)
+            for (int n = 0; n < N; ++n) {
+                const uint8_t *wrow = W_q6k + (size_t)n * row_bytes;
+                __m256 acc = _mm256_setzero_ps();
+                for (int sb = 0; sb < nsb; ++sb) {
+                    unpack_q6_k_sb(wrow + (size_t)sb * 210, w256);
+                    const float *xp = X + sb * 256;
+                    for (int k = 0; k < 256; k += 8) {
+                        acc = _mm256_fmadd_ps(_mm256_load_ps(w256 + k), _mm256_loadu_ps(xp + k), acc);
+                    }
+                }
+                Y[n] = hsum_ps_avx2(acc);
+            }
+        }
+        return;
+    }
 
     #pragma omp parallel num_threads(n_threads)
     {
@@ -846,3 +1009,176 @@ LLMD_DEFINE_TILED_KERNELS(q2_k, 256, 84, _unpack_q2_k)
 LLMD_DEFINE_TILED_KERNELS(q3_k, 256, 110, _unpack_q3_k)
 LLMD_DEFINE_TILED_KERNELS(f16, 32, 64, _unpack_f16_32)
 LLMD_DEFINE_TILED_KERNELS(bf16, 32, 64, _unpack_bf16_32)
+
+/* =========================================================================
+ * Phase B (S2): Fused Zero-Copy Native C AVX2 BF16 Cut Cross-Entropy Kernel
+ * Reads uint16_t BF16 lm_head straight into YMM registers (ZERO 604MB->1.2GB FP32 copy!)
+ * ========================================================================= */
+
+static inline __m256 _load_bf16_8(const uint16_t *p) {
+    __m128i u16 = _mm_loadu_si128((const __m128i *)p);
+    __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
+    return _mm256_castsi256_ps(u32);
+}
+
+static inline float _dot_f32_bf16_avx2(const float *h, const uint16_t *w, int D) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int d = 0;
+    for (; d + 15 < D; d += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(h + d),     _load_bf16_8(w + d),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(h + d + 8), _load_bf16_8(w + d + 8), acc1);
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
+    for (; d + 7 < D; d += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(h + d), _load_bf16_8(w + d), acc);
+    }
+    float s = hsum_ps_avx2(acc);
+    for (; d < D; ++d) s += h[d] * _bf16_to_fp32(w[d]);
+    return s;
+}
+
+void cce_bf16_fwd_c(
+    const float *H, const uint16_t *W_bf16, const int64_t *targets,
+    float *lse_out, float *tile_max_out, float *z_tgt_out,
+    int T, int V, int D, int tile_v, float logit_scale, float softcap, int nt
+) {
+    const int n_tiles = (V + tile_v - 1) / tile_v;
+    /* Precompute exact target logits z_tgt[t] */
+    for (int t = 0; t < T; ++t) {
+        int64_t tgt = targets[t];
+        if (tgt < 0 || tgt >= V) { z_tgt_out[t] = 0.0f; continue; }
+        float z = _dot_f32_bf16_avx2(H + (size_t)t * D, W_bf16 + (size_t)tgt * D, D) * logit_scale;
+        if (softcap > 0.0f) z = tanhf(z / softcap) * softcap;
+        z_tgt_out[t] = z;
+    }
+
+    /* Online per-tile max & log-sum-exp directly over BF16 bytes (zero FP32 copy!) */
+    float *tile_lse = (float *)malloc((size_t)T * n_tiles * sizeof(float));
+    if (!tile_lse) return;
+    _Pragma("omp parallel for num_threads(nt > 0 ? nt : 1) schedule(static)")
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        int v0 = ti * tile_v;
+        int v1 = (v0 + tile_v < V) ? (v0 + tile_v) : V;
+        float m_loc[256];
+        float s_loc[256];
+        int use_heap = (T > 256);
+        float *tm = use_heap ? (float *)malloc((size_t)T * sizeof(float)) : m_loc;
+        float *ts = use_heap ? (float *)malloc((size_t)T * sizeof(float)) : s_loc;
+        for (int t = 0; t < T; ++t) { tm[t] = -INFINITY; ts[t] = 0.0f; }
+        for (int v = v0; v < v1; ++v) {
+            const uint16_t *wv = W_bf16 + (size_t)v * D;
+            for (int t = 0; t < T; ++t) {
+                float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
+                if (softcap > 0.0f) z = tanhf(z / softcap) * softcap;
+                if (z > tm[t]) {
+                    ts[t] = ts[t] * expf(tm[t] - z) + 1.0f;
+                    tm[t] = z;
+                } else {
+                    ts[t] += expf(z - tm[t]);
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            tile_max_out[(size_t)t * n_tiles + ti] = tm[t];
+            tile_lse[(size_t)t * n_tiles + ti] = tm[t] + logf(ts[t] > 1e-30f ? ts[t] : 1e-30f);
+        }
+        if (use_heap) { free(tm); free(ts); }
+    }
+
+    for (int t = 0; t < T; ++t) {
+        float m = -INFINITY;
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            float v = tile_lse[(size_t)t * n_tiles + ti];
+            if (v > m) m = v;
+        }
+        float s = 0.0f;
+        for (int ti = 0; ti < n_tiles; ++ti) s += expf(tile_lse[(size_t)t * n_tiles + ti] - m);
+        lse_out[t] = m + logf(s > 1e-30f ? s : 1e-30f);
+    }
+    free(tile_lse);
+}
+
+void cce_bf16_bwd_c(
+    const float *H, const uint16_t *W_bf16, const int64_t *targets,
+    const float *lse, const float *tile_max, const float *row_scale, const float *z_mult,
+    float *grad_h_out, int T, int V, int D, int tile_v,
+    float logit_scale, float softcap, float skip_thresh, int nt
+) {
+    const int n_tiles = (V + tile_v - 1) / tile_v;
+    const float log_thresh = (skip_thresh > 0.0f) ? logf(skip_thresh) : -INFINITY;
+    memset(grad_h_out, 0, (size_t)T * D * sizeof(float));
+    int eff_nt = (nt > 0) ? nt : 1;
+    float *tls = (float *)calloc((size_t)eff_nt * T * D, sizeof(float));
+    if (!tls) return;
+
+    _Pragma("omp parallel num_threads(eff_nt)")
+    {
+        int tid = omp_get_thread_num();
+        float *gh_loc = tls + (size_t)tid * T * D;
+        _Pragma("omp for schedule(guided, 1)")
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            int v0 = ti * tile_v;
+            int v1 = (v0 + tile_v < V) ? (v0 + tile_v) : V;
+            /* Two-level active-row check BEFORE touching W_bf16 memory! */
+            int active_t[256];
+            int n_act = 0;
+            for (int t = 0; t < T && n_act < 256; ++t) {
+                int64_t tgt = targets[t];
+                int has_tgt = (tgt >= v0 && tgt < v1);
+                if (has_tgt || (tile_max[(size_t)t * n_tiles + ti] - lse[t]) >= log_thresh) {
+                    active_t[n_act++] = t;
+                }
+            }
+            if (n_act == 0 && T <= 256) continue;
+            if (T > 256) {
+                for (int v = v0; v < v1; ++v) {
+                    const uint16_t *wv = W_bf16 + (size_t)v * D;
+                    for (int t = 0; t < T; ++t) {
+                        float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
+                        float zc = (softcap > 0.0f) ? tanhf(z / softcap) * softcap : z;
+                        float p = expf(zc - lse[t]);
+                        float g = p * z_mult[t] - ((targets[t] == v) ? 1.0f : 0.0f);
+                        g *= row_scale[t] * logit_scale;
+                        if (softcap > 0.0f) { float r = zc / softcap; g *= (1.0f - r * r); }
+                        if (fabsf(g) < 1e-12f) continue;
+                        __m256 vg = _mm256_set1_ps(g);
+                        float *gt = gh_loc + (size_t)t * D;
+                        int d = 0;
+                        for (; d + 7 < D; d += 8) {
+                            _mm256_storeu_ps(gt + d, _mm256_fmadd_ps(vg, _load_bf16_8(wv + d), _mm256_loadu_ps(gt + d)));
+                        }
+                        for (; d < D; ++d) gt[d] += g * _bf16_to_fp32(wv[d]);
+                    }
+                }
+                continue;
+            }
+            for (int v = v0; v < v1; ++v) {
+                const uint16_t *wv = W_bf16 + (size_t)v * D;
+                for (int ai = 0; ai < n_act; ++ai) {
+                    int t = active_t[ai];
+                    float z = _dot_f32_bf16_avx2(H + (size_t)t * D, wv, D) * logit_scale;
+                    float zc = (softcap > 0.0f) ? tanhf(z / softcap) * softcap : z;
+                    float p = expf(zc - lse[t]);
+                    float g = p * z_mult[t] - ((targets[t] == v) ? 1.0f : 0.0f);
+                    g *= row_scale[t] * logit_scale;
+                    if (softcap > 0.0f) { float r = zc / softcap; g *= (1.0f - r * r); }
+                    if (fabsf(g) < 1e-12f) continue;
+                    __m256 vg = _mm256_set1_ps(g);
+                    float *gt = gh_loc + (size_t)t * D;
+                    int d = 0;
+                    for (; d + 7 < D; d += 8) {
+                        _mm256_storeu_ps(gt + d, _mm256_fmadd_ps(vg, _load_bf16_8(wv + d), _mm256_loadu_ps(gt + d)));
+                    }
+                    for (; d < D; ++d) gt[d] += g * _bf16_to_fp32(wv[d]);
+                }
+            }
+        }
+    }
+    size_t sz = (size_t)T * D;
+    for (int t = 0; t < eff_nt; ++t) {
+        const float *loc = tls + (size_t)t * sz;
+        for (size_t i = 0; i < sz; ++i) grad_h_out[i] += loc[i];
+    }
+    free(tls);
+}

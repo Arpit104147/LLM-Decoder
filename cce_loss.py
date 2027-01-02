@@ -52,41 +52,57 @@ class _CutCrossEntropyFn(torch.autograd.Function):
             wt = torch.where(valid, weights.detach().float().reshape(T), torch.zeros((), dtype=torch.float32, device=dev))
         w_sum = wt.sum().clamp(min=1e-12)
 
-        # Target logits computed directly via embedding gather: O(T * D), zero full-vocab matmul!
-        w_tgt = w.index_select(0, safe_targets).float()
-        z_tgt = (hf * w_tgt).sum(dim=-1)
-        if bias is not None:
-            z_tgt = z_tgt + bias.index_select(0, safe_targets).float()
-        if logit_scale != 1.0:
-            z_tgt = z_tgt * logit_scale
-        if softcap > 0.0:
-            z_tgt = torch.tanh(z_tgt / softcap) * softcap
-
-        m = torch.full((T,), -float("inf"), dtype=torch.float32, device=dev)
-        s = torch.zeros((T,), dtype=torch.float32, device=dev)
+        # Fast zero-copy native C AVX2 BF16 path on CPU (S1 + S2: eliminates 604MB->1.2GB FP32 copy!)
         b_v = max(256, int(tile_size))
-        for v0 in range(0, V, b_v):
-            v1 = min(V, v0 + b_v)
-            wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
-            lg = F.linear(hf.to(wt_c.dtype), wt_c).float()
-            if bias is not None:
-                lg = lg + bias[v0:v1].float()
-            if logit_scale != 1.0:
-                lg = lg * logit_scale
-            if softcap > 0.0:
-                lg = torch.tanh(lg / softcap) * softcap
-            tile_m = lg.amax(dim=-1)
-            new_m = torch.maximum(m, tile_m)
-            s = s * torch.exp(m - new_m) + torch.exp(lg - new_m.unsqueeze(-1)).sum(dim=-1)
-            m = new_m
+        used_c_bf16 = False
+        tile_max = None
+        if w_is_bf16 and bias is None and dev.type == "cpu" and w.is_contiguous():
+            import cpu_ops as _cops
+            if _cops.has_cce_bf16():
+                lse, tile_max, z_tgt = _cops.cce_bf16_fwd(
+                    hf, w, safe_targets, tile_v=b_v, logit_scale=float(logit_scale), softcap=float(softcap)
+                )
+                used_c_bf16 = True
 
-        lse = m + torch.log(s.clamp(min=1e-30))
+        if not used_c_bf16:
+            # Target logits computed directly via embedding gather: O(T * D), zero full-vocab matmul!
+            w_tgt = w.index_select(0, safe_targets).float()
+            z_tgt = (hf * w_tgt).sum(dim=-1)
+            if bias is not None:
+                z_tgt = z_tgt + bias.index_select(0, safe_targets).float()
+            if logit_scale != 1.0:
+                z_tgt = z_tgt * logit_scale
+            if softcap > 0.0:
+                z_tgt = torch.tanh(z_tgt / softcap) * softcap
+
+            n_tiles = (V + b_v - 1) // b_v
+            tile_max = torch.empty((T, n_tiles), dtype=torch.float32, device=dev)
+            m = torch.full((T,), -float("inf"), dtype=torch.float32, device=dev)
+            s = torch.zeros((T,), dtype=torch.float32, device=dev)
+            for ti, v0 in enumerate(range(0, V, b_v)):
+                v1 = min(V, v0 + b_v)
+                wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
+                lg = F.linear(hf.to(wt_c.dtype), wt_c).float()
+                if bias is not None:
+                    lg = lg + bias[v0:v1].float()
+                if logit_scale != 1.0:
+                    lg = lg * logit_scale
+                if softcap > 0.0:
+                    lg = torch.tanh(lg / softcap) * softcap
+                tm_t = lg.amax(dim=-1)
+                tile_max[:, ti] = tm_t
+                new_m = torch.maximum(m, tm_t)
+                s = s * torch.exp(m - new_m) + torch.exp(lg - new_m.unsqueeze(-1)).sum(dim=-1)
+                m = new_m
+            lse = m + torch.log(s.clamp(min=1e-30))
+
         per_tok = lse - z_tgt
         if z_loss_weight > 0.0:
             per_tok = per_tok + z_loss_weight * (lse * lse)
         loss = (per_tok * wt).sum() / w_sum
 
-        ctx.save_for_backward(h, w, lse, safe_targets, wt)
+        ctx.save_for_backward(h, w, lse, safe_targets, wt, tile_max)
+        ctx.used_c_bf16 = used_c_bf16
         ctx.has_bias = bias is not None
         if bias is not None:
             ctx.bias = bias
@@ -103,7 +119,7 @@ class _CutCrossEntropyFn(torch.autograd.Function):
         if getattr(ctx, "empty", False):
             (h_only,) = ctx.saved_tensors
             return torch.zeros_like(h_only), None, None, None, None, None, None, None, None, None
-        h, w, lse, targets, wt = ctx.saved_tensors
+        h, w, lse, targets, wt, tile_max = ctx.saved_tensors
         bias = ctx.bias if ctx.has_bias else None
         T, D = h.shape
         V = w.size(0)
@@ -114,16 +130,59 @@ class _CutCrossEntropyFn(torch.autograd.Function):
         scale_g = float(grad_out.detach().item()) / max(1e-12, ctx.w_sum)
         row_scale = wt * scale_g  # [T]
         z_mult = (1.0 + 2.0 * ctx.z_loss_weight * lse) if ctx.z_loss_weight > 0.0 else torch.ones_like(lse)
-        grad_h = torch.zeros((T, D), dtype=torch.float32, device=dev)
 
         ls = ctx.logit_scale
         cap = ctx.softcap
         skip_t = ctx.skip_thresh
         b_v = ctx.tile_size
 
-        for v0 in range(0, V, b_v):
+        if getattr(ctx, "used_c_bf16", False):
+            import cpu_ops as _cops
+            grad_h = _cops.cce_bf16_bwd(
+                hf, w, targets, lse, tile_max, row_scale, z_mult,
+                tile_v=b_v, logit_scale=ls, softcap=cap, skip_thresh=skip_t,
+            )
+            return grad_h.to(h.dtype), None, None, None, None, None, None, None, None, None
+
+        grad_h = torch.zeros((T, D), dtype=torch.float32, device=dev)
+        log_thresh = math.log(skip_t) if skip_t > 0.0 else -float("inf")
+
+        for ti, v0 in enumerate(range(0, V, b_v)):
             v1 = min(V, v0 + b_v)
+            # S1: Two-level active-tile skip BEFORE touching w[v0:v1] or running ANY matmul!
+            if skip_t > 0.0:
+                has_tgt = (targets >= v0) & (targets < v1)
+                active_pre = ((tile_max[:, ti] - lse) >= log_thresh) | has_tgt
+                if not bool(active_pre.any()):
+                    continue
+            else:
+                active_pre = None
+
             wt_c = w[v0:v1].float() if (w_is_bf16 and dev.type == "cpu") else w[v0:v1]
+            if active_pre is not None and not bool(active_pre.all()):
+                idx_a = torch.nonzero(active_pre, as_tuple=False).squeeze(-1)
+                hf_a = hf.index_select(0, idx_a)
+                u = F.linear(hf_a.to(wt_c.dtype), wt_c).float()
+                if bias is not None:
+                    u = u + bias[v0:v1].float()
+                if ls != 1.0:
+                    u = u * ls
+                z = torch.tanh(u / cap) * cap if cap > 0.0 else u
+                p = torch.exp(z - lse.index_select(0, idx_a).unsqueeze(-1))
+                g = p * z_mult.index_select(0, idx_a).unsqueeze(-1)
+                tgt_a = targets.index_select(0, idx_a)
+                in_tile = (tgt_a >= v0) & (tgt_a < v1)
+                if bool(in_tile.any()):
+                    r_i = torch.nonzero(in_tile, as_tuple=False).squeeze(-1)
+                    g[r_i, tgt_a[r_i] - v0] -= 1.0
+                g.mul_(row_scale.index_select(0, idx_a).unsqueeze(-1))
+                if cap > 0.0:
+                    g.mul_(1.0 - (z / cap).square())
+                if ls != 1.0:
+                    g.mul_(ls)
+                grad_h.index_add_(0, idx_a, torch.matmul(g, wt_c.float()))
+                continue
+
             u = F.linear(hf.to(wt_c.dtype), wt_c).float()
             if bias is not None:
                 u = u + bias[v0:v1].float()
@@ -131,32 +190,6 @@ class _CutCrossEntropyFn(torch.autograd.Function):
                 u = u * ls
             z = torch.tanh(u / cap) * cap if cap > 0.0 else u
             p = torch.exp(z - lse.unsqueeze(-1))
-
-            if skip_t > 0.0:
-                has_tgt = (targets >= v0) & (targets < v1)
-                active = (p.amax(dim=-1) >= skip_t) | has_tgt
-                if not bool(active.any()):
-                    continue
-                if not bool(active.all()):
-                    idx_a = torch.nonzero(active, as_tuple=False).squeeze(-1)
-                    p_a = p.index_select(0, idx_a)
-                    z_a = z.index_select(0, idx_a)
-                    zm_a = z_mult.index_select(0, idx_a)
-                    rs_a = row_scale.index_select(0, idx_a)
-                    g = p_a * zm_a.unsqueeze(-1)
-                    tgt_a = targets.index_select(0, idx_a)
-                    in_tile = (tgt_a >= v0) & (tgt_a < v1)
-                    if bool(in_tile.any()):
-                        r_i = torch.nonzero(in_tile, as_tuple=False).squeeze(-1)
-                        g[r_i, tgt_a[r_i] - v0] -= 1.0
-                    g.mul_(rs_a.unsqueeze(-1))
-                    if cap > 0.0:
-                        g.mul_(1.0 - (z_a / cap).square())
-                    if ls != 1.0:
-                        g.mul_(ls)
-                    grad_h.index_add_(0, idx_a, torch.matmul(g, wt_c.float()))
-                    continue
-
             g = p * z_mult.unsqueeze(-1)
             in_tile = (targets >= v0) & (targets < v1)
             if bool(in_tile.any()):

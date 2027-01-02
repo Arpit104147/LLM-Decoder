@@ -149,8 +149,34 @@ class NullSpaceBank:
         return U_new, S_new
 
 
+def project_lora_init_nullspace(attached: list[tuple[str, Any]], bank: NullSpaceBank) -> int:
+    """Project BOTH MiLoRA/PiSSA baseline lora_a0 AND trainable lora_a into the protected null space.
+
+    Guarantees exact step-0 identity (B0 @ A0_proj - B0 @ A0_proj == 0) AND zero spurious leak
+    onto protected anchor subspace K0 at every step t (B_t A_t P_null - B0 A0 P_null) K0 == 0!
+    Fixes Bug B1 (where projecting A without A0 leaked -s * B0 * A0 * U0 * U0^T into anchors).
+    """
+    n_proj = 0
+    with torch.no_grad():
+        for gn, mod in attached:
+            if getattr(mod, "lora_a", None) is None:
+                continue
+            entry = bank.get(gn)
+            if entry is None:
+                continue
+            U_r = torch.from_numpy(entry[0].astype(np.float32)).to(mod.lora_a.device)
+            if getattr(mod, "lora_a0", None) is not None:
+                a0_proj = proj_null_torch(mod.lora_a0, U_r)
+                mod.lora_a0.copy_(a0_proj)
+                mod.lora_a.copy_(a0_proj)
+            else:
+                mod.lora_a.copy_(proj_null_torch(mod.lora_a, U_r))
+            n_proj += 1
+    return n_proj
+
+
 def project_lora_a_nullspace(attached: list[tuple[str, Any]], bank: NullSpaceBank) -> int:
-    """Project every attached LoRA A matrix into the preserved null space: A <- A - (A U_r) U_r^T."""
+    """Project every attached LoRA A matrix (and unprojected A0 safety guard) into the preserved null space."""
     n_proj = 0
     with torch.no_grad():
         for gn, mod in attached:
@@ -161,5 +187,10 @@ def project_lora_a_nullspace(attached: list[tuple[str, Any]], bank: NullSpaceBan
                 continue
             U_r = torch.from_numpy(entry[0].astype(np.float32)).to(mod.lora_a.device)
             mod.lora_a.copy_(proj_null_torch(mod.lora_a, U_r))
+            if getattr(mod, "lora_a0", None) is not None:
+                # Defensive invariant: never leave lora_a0 outside the protected null space
+                leak = float((mod.lora_a0.float() @ U_r.float()).abs().max().item())
+                if leak > 1e-5:
+                    mod.lora_a0.copy_(proj_null_torch(mod.lora_a0, U_r))
             n_proj += 1
     return n_proj

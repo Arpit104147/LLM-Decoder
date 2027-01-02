@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))      # the project folder (app modules)
+sys.path.insert(0, str(Path(__file__).resolve().parent))          # tests/ folder for sibling imports
 import gguf_core as core
 
 tmp = Path(tempfile.mkdtemp(prefix="llmdec_app_"))

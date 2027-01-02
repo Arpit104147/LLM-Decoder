@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover
 
 _KERNEL_DIR = Path(__file__).resolve().parent / "kernels"
 _KERNEL_SRC = _KERNEL_DIR / "cpu_kernels.c"
+_QUANT_SRC = _KERNEL_DIR / "quant_kernels.c"
 
 
 def _shared_lib_ext(plat: str | None = None) -> str:
@@ -61,6 +62,7 @@ _ALIGN_REQ = {
 }
 
 _LIB: ctypes.CDLL | None = None
+_QLIB: ctypes.CDLL | None = None
 _HAS_AVXVNNI = False
 _INIT_DONE = False
 _INIT_ERROR: str | None = None
@@ -92,77 +94,172 @@ def _register_lib(lib: ctypes.CDLL) -> bool:
             fobj.restype = None
     lib.llmd_has_avx_vnni.argtypes = []
     lib.llmd_has_avx_vnni.restype = ctypes.c_int
+    if hasattr(lib, "cce_bf16_fwd_c"):
+        lib.cce_bf16_fwd_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+        ]
+        lib.cce_bf16_fwd_c.restype = None
+        lib.cce_bf16_bwd_c.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+        ]
+        lib.cce_bf16_bwd_c.restype = None
     return bool(lib.llmd_has_avx_vnni())
 
 
-def _build_or_load() -> ctypes.CDLL | None:
-    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-    global _LIB, _HAS_AVXVNNI, _INIT_DONE, _INIT_ERROR
-    if _INIT_DONE:
-        return _LIB
-    _INIT_DONE = True
-    ext = _shared_lib_ext()
-    bundled = _KERNEL_DIR / f"libllmd_cpu_portable{ext}"
-    cc = shutil.which("gcc") or shutil.which("clang")
-    # 1. Try JIT -march=native into user-writable cache dir when compiler & source exist (safe inside read-only AppImage!)
-    if _KERNEL_SRC.is_file() and cc:
+def _register_qlib(qlib: ctypes.CDLL) -> None:
+    qlib.quant_q4_0_awq_c.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    qlib.quant_q4_0_awq_c.restype = None
+    for nm in ("quant_q8_0_c", "quant_q4_k_c", "quant_q5_k_c", "quant_q6_k_c"):
+        fn = getattr(qlib, nm)
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        fn.restype = None
+
+
+def _compile_or_load_so(src: Path, prefix: str, bundled_name: str, ext: str, cc: str | None) -> tuple[ctypes.CDLL | None, str | None]:
+    err: str | None = None
+    if src.is_file() and cc:
         try:
-            src_bytes = _KERNEL_SRC.read_bytes()
+            src_bytes = src.read_bytes()
             tag = hashlib.sha256(src_bytes + cc.encode("utf-8")).hexdigest()[:16]
             _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            so_path = _CACHE_DIR / f"libllmd_cpu_{tag}{ext}"
+            so_path = _CACHE_DIR / f"{prefix}_{tag}{ext}"
             if not so_path.is_file():
-                tmp_so = _CACHE_DIR / f".libllmd_cpu_{tag}_{os.getpid()}.tmp{ext}"
+                tmp_so = _CACHE_DIR / f".{prefix}_{tag}_{os.getpid()}.tmp{ext}"
                 is_mac = sys.platform == "darwin"
                 flags = ["-O3", "-shared", "-fPIC"]
                 if not is_mac:
                     flags.extend(["-march=native", "-fopenmp"])
                 elif platform.machine().lower() in ("arm64", "aarch64"):
                     flags.append("-mcpu=apple-m1")
-                cmd = [cc, *flags, str(_KERNEL_SRC), "-o", str(tmp_so), "-lm"]
+                cmd = [cc, *flags, str(src), "-o", str(tmp_so), "-lm"]
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 if proc.returncode != 0 and "-fopenmp" in flags:
-                    # Retry cleanly without OpenMP (e.g. minimal clang/mingw installs)
                     flags = [f for f in flags if f != "-fopenmp"]
-                    cmd = [cc, *flags, str(_KERNEL_SRC), "-o", str(tmp_so), "-lm"]
+                    cmd = [cc, *flags, str(src), "-o", str(tmp_so), "-lm"]
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                 if proc.returncode == 0:
                     os.replace(tmp_so, so_path)
                 else:
                     tmp_so.unlink(missing_ok=True)
-                    _INIT_ERROR = proc.stderr.strip()[-400:]
+                    err = proc.stderr.strip()[-400:]
             if so_path.is_file():
-                lib = ctypes.CDLL(str(so_path))
-                _HAS_AVXVNNI = _register_lib(lib)
-                _LIB = lib
-                return lib
+                return ctypes.CDLL(str(so_path)), None
         except Exception as ex:
-            _INIT_ERROR = str(ex)
-    # 2. Fallback to prebuilt portable bundled library (AppImage / Windows / macOS installers)
+            err = str(ex)
+    bundled = _KERNEL_DIR / f"{bundled_name}{ext}"
     if bundled.is_file():
         try:
-            lib = ctypes.CDLL(str(bundled))
+            return ctypes.CDLL(str(bundled)), None
+        except Exception as ex:
+            err = str(ex)
+    return None, (err or "no C compiler (gcc/clang) or bundled kernel library found")
+
+
+def _build_or_load() -> ctypes.CDLL | None:
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    global _LIB, _QLIB, _HAS_AVXVNNI, _INIT_DONE, _INIT_ERROR
+    if _INIT_DONE:
+        return _LIB
+    _INIT_DONE = True
+    ext = _shared_lib_ext()
+    cc = shutil.which("gcc") or shutil.which("clang")
+    lib, err = _compile_or_load_so(_KERNEL_SRC, "libllmd_cpu", "libllmd_cpu_portable", ext, cc)
+    if lib is not None:
+        try:
             _HAS_AVXVNNI = _register_lib(lib)
             _LIB = lib
-            _INIT_ERROR = None
-            return lib
         except Exception as ex:
             _INIT_ERROR = str(ex)
-    if not _INIT_ERROR:
-        _INIT_ERROR = "no C compiler (gcc/clang) or bundled kernel library found"
-    return None
+    else:
+        _INIT_ERROR = err
+    qlib, _qerr = _compile_or_load_so(_QUANT_SRC, "libllmd_quant", "libllmd_quant_portable", ext, cc)
+    if qlib is not None:
+        try:
+            _register_qlib(qlib)
+            _QLIB = qlib
+        except Exception:
+            _QLIB = None
+    return _LIB
 
 
 _build_or_load()
 HAS_NATIVE_CPU_KERNELS: bool = _LIB is not None
+HAS_NATIVE_QUANT_KERNELS: bool = _QLIB is not None
 HAS_AVX_VNNI: bool = _HAS_AVXVNNI
+
+_QUANT_OUT_BYTES = {
+    "Q4_0": (32, 18),
+    "Q8_0": (32, 34),
+    "Q4_K": (256, 144),
+    "Q5_K": (256, 176),
+    "Q6_K": (256, 210),
+}
+SUPPORTED_NATIVE_QUANT_ENCODERS = frozenset(_QUANT_OUT_BYTES.keys())
+
+
+def quantize_blocks_c(
+    vals: np.ndarray,
+    quant_name: str,
+    col_weights: np.ndarray | None = None,
+    do_adaround: bool = True,
+    n_threads: int | None = None,
+) -> np.ndarray | None:
+    """Multi-threaded OpenMP C/AVX2 AWQ block encoder. Returns (n_blocks, block_bytes) uint8 or None."""
+    if _QLIB is None:
+        return None
+    spec = _QUANT_OUT_BYTES.get(str(quant_name).upper())
+    if spec is None:
+        return None
+    bs, bbytes = spec
+    v = np.ascontiguousarray(vals, dtype=np.float32).reshape(-1, bs)
+    n_blk = int(v.shape[0])
+    if n_blk == 0:
+        return np.empty((0, bbytes), dtype=np.uint8)
+    imp_ptr = 0
+    imp_arr = None
+    if col_weights is not None:
+        cw = np.ascontiguousarray(col_weights, dtype=np.float32)
+        if cw.shape == v.shape:
+            imp_arr = cw
+        elif cw.ndim == 1 and cw.size == bs:
+            imp_arr = np.ascontiguousarray(np.broadcast_to(cw[None, :], v.shape), dtype=np.float32)
+        if imp_arr is not None:
+            imp_ptr = imp_arr.ctypes.data
+    out = np.empty((n_blk, bbytes), dtype=np.uint8)
+    nt = int(n_threads) if n_threads else (1 if n_blk < 512 else max(2, min(10, (os.cpu_count() or 4) - 2)))
+    qn = str(quant_name).upper()
+    if qn == "Q4_0":
+        _QLIB.quant_q4_0_awq_c(v.ctypes.data, imp_ptr, out.ctypes.data, n_blk, 1 if do_adaround else 0, nt)
+    elif qn == "Q8_0":
+        _QLIB.quant_q8_0_c(v.ctypes.data, imp_ptr, out.ctypes.data, n_blk, nt)
+    elif qn == "Q4_K":
+        _QLIB.quant_q4_k_c(v.ctypes.data, imp_ptr, out.ctypes.data, n_blk, nt)
+    elif qn == "Q5_K":
+        _QLIB.quant_q5_k_c(v.ctypes.data, imp_ptr, out.ctypes.data, n_blk, nt)
+    elif qn == "Q6_K":
+        _QLIB.quant_q6_k_c(v.ctypes.data, imp_ptr, out.ctypes.data, n_blk, nt)
+    return out
 
 
 def status() -> dict[str, Any]:
     return {
         "has_native_cpu_kernels": HAS_NATIVE_CPU_KERNELS,
+        "has_native_quant_kernels": HAS_NATIVE_QUANT_KERNELS,
         "has_avx_vnni": HAS_AVX_VNNI,
         "supported_quants": sorted(SUPPORTED_NATIVE_QUANTS),
+        "supported_quant_encoders": sorted(SUPPORTED_NATIVE_QUANT_ENCODERS),
         "error": _INIT_ERROR,
     }
 
@@ -222,3 +319,67 @@ def linear_bwd_x_raw(
     fn = getattr(_LIB, _fn_name(quant_name, "bwd_x"))
     fn(g2.data_ptr(), w_c.ctypes.data, dx.data_ptr(), M, N, K, nt)
     return dx.reshape(*orig_shape[:-1], K)
+
+
+def has_cce_bf16() -> bool:
+    return _LIB is not None and hasattr(_LIB, "cce_bf16_fwd_c")
+
+
+def cce_bf16_fwd(
+    h: "torch.Tensor",
+    w_bf16: "torch.Tensor",
+    targets: "torch.Tensor",
+    tile_v: int = 4096,
+    logit_scale: float = 1.0,
+    softcap: float = 0.0,
+    n_threads: int | None = None,
+) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Zero-copy native C AVX2 BF16 CCE forward returning (lse [T], tile_max [T, n_tiles], z_tgt [T])."""
+    assert _LIB is not None
+    hf = h.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    T, D = int(hf.size(0)), int(hf.size(1))
+    V = int(w_bf16.size(0))
+    n_tiles = (V + tile_v - 1) // tile_v
+    tgts = targets.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    lse = torch.empty((T,), dtype=torch.float32)
+    tile_max = torch.empty((T, n_tiles), dtype=torch.float32)
+    z_tgt = torch.empty((T,), dtype=torch.float32)
+    nt = int(n_threads) if n_threads else _default_threads(T, V, D)
+    _LIB.cce_bf16_fwd_c(
+        hf.data_ptr(), w_bf16.data_ptr(), tgts.data_ptr(),
+        lse.data_ptr(), tile_max.data_ptr(), z_tgt.data_ptr(),
+        T, V, D, int(tile_v), float(logit_scale), float(softcap), nt,
+    )
+    return lse, tile_max, z_tgt
+
+
+def cce_bf16_bwd(
+    h: "torch.Tensor",
+    w_bf16: "torch.Tensor",
+    targets: "torch.Tensor",
+    lse: "torch.Tensor",
+    tile_max: "torch.Tensor",
+    row_scale: "torch.Tensor",
+    z_mult: "torch.Tensor",
+    tile_v: int = 4096,
+    logit_scale: float = 1.0,
+    softcap: float = 0.0,
+    skip_thresh: float = 1e-6,
+    n_threads: int | None = None,
+) -> "torch.Tensor":
+    """Zero-copy native C AVX2 BF16 CCE backward with two-level active-tile skipping."""
+    assert _LIB is not None
+    hf = h.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    T, D = int(hf.size(0)), int(hf.size(1))
+    V = int(w_bf16.size(0))
+    tgts = targets.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    gh = torch.empty((T, D), dtype=torch.float32)
+    nt = int(n_threads) if n_threads else _default_threads(T, V, D)
+    _LIB.cce_bf16_bwd_c(
+        hf.data_ptr(), w_bf16.data_ptr(), tgts.data_ptr(),
+        lse.contiguous().data_ptr(), tile_max.contiguous().data_ptr(),
+        row_scale.contiguous().data_ptr(), z_mult.contiguous().data_ptr(),
+        gh.data_ptr(), T, V, D, int(tile_v),
+        float(logit_scale), float(softcap), float(skip_thresh), nt,
+    )
+    return gh
